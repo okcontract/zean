@@ -30,6 +30,45 @@ the executable, and repeat `--search-prefix` for dependencies such as zstd.
 On macOS, pass the SDK's `usr/lib/libc++.tbd` to `--system-libcpp` when
 linking against the system C++ library.
 
+### macOS (Apple Silicon, Homebrew)
+
+Install LLVM 22, LLD 22, and Ninja with Homebrew. The LLVM and LLD
+formulae are keg-only, so pass their prefixes explicitly; there is no need
+to link them.
+
+```sh
+brew install llvm@22 lld@22 ninja cmake
+```
+
+Download the Zig 0.17.1 bootstrap compiler and check out a clean source tree
+at the release revision.
+
+```sh
+curl -LO https://ziglang.org/download/0.17.1/zig-aarch64-macos-0.17.1.tar.xz
+tar xf zig-aarch64-macos-0.17.1.tar.xz
+git clone --depth 1 --branch 0.17.1 https://github.com/ziglang/zig.git zig-src
+git -C zig-src rev-parse HEAD   # be248cc1fdc3cc654f9ec8ba68514bcb93b204fe
+```
+
+Then build the instrumented compiler with the Homebrew prefixes, the
+Command Line Tools SDK's `libc++.tbd`, and zstd.
+
+```sh
+zig-aarch64-macos-0.17.1/zig build toolchain -- \
+  --zig-tree zig-src \
+  --bootstrap zig-aarch64-macos-0.17.1/zig \
+  --llvm-prefix /opt/homebrew/opt/llvm@22 \
+  --lld-prefix /opt/homebrew/opt/lld@22 \
+  --system-libcpp /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/lib/libc++.tbd \
+  --search-prefix /opt/homebrew/opt/zstd \
+  --fresh-air --jobs 6 --output /tmp/zean-toolchain
+```
+
+With LLVM 22.1.8, LLD 22.1.8, and Ninja 1.13.2 on macOS 15.7.4 (AArch64),
+this produced a `report.json` with `"status": "built"` and matching LLVM
+smoke objects in about 300 seconds with `--jobs 6`. `check-patch` prints its
+JSON to stdout; the toolchain build is the step that writes `report.json`.
+
 The builder archives the clean revision and patches that copy. It checks the
 compiler version, source and tool hashes, and compares a smoke-test object
 with the bootstrap compiler's output. Inspect `report.json` and the retained
