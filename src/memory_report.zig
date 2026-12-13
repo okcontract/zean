@@ -84,11 +84,16 @@ fn operation(tree: Ast, node: Ast.Node.Index, calls: []const Str, copies: []cons
         if (std.mem.eql(u8, name, "@memmove")) return .{ .name = name, .token = main, .obligations = &.{ "source-bounds", "destination-bounds", "initialized", "live-ranges", "contents", "frame" } };
         const kinds: []const Str = if (c.oneOf(name, &.{ "@ptrCast", "@ptrFromInt", "@fieldParentPtr", "@intFromPtr", "@constCast", "@volatileCast", "@addrSpaceCast" }))
             &.{ "provenance", "live-ranges", "access-permission" }
-        else if (std.mem.eql(u8, name, "@alignCast")) &.{ "alignment", "provenance" }
-        else if (c.oneOf(name, &.{ "@atomicLoad", "@atomicStore", "@atomicRmw", "@cmpxchgStrong", "@cmpxchgWeak", "@fence" })) &.{ "synchronization", "live-ranges" }
-        else if (c.oneOf(name, &.{ "@memset", "@memmove" })) &.{ "destination-bounds", "live-ranges" }
-        else if (c.oneOf(name, &.{ "@extern", "@cImport", "@call" })) &.{"foreign-effects"}
-        else return .{ .name = name, .token = main, .obligations = &.{"builtin-effects"}, .unexamined = true };
+        else if (std.mem.eql(u8, name, "@alignCast"))
+            &.{ "alignment", "provenance" }
+        else if (c.oneOf(name, &.{ "@atomicLoad", "@atomicStore", "@atomicRmw", "@cmpxchgStrong", "@cmpxchgWeak", "@fence" }))
+            &.{ "synchronization", "live-ranges" }
+        else if (c.oneOf(name, &.{ "@memset", "@memmove" }))
+            &.{ "destination-bounds", "live-ranges" }
+        else if (c.oneOf(name, &.{ "@extern", "@cImport", "@call" }))
+            &.{"foreign-effects"}
+        else
+            return .{ .name = name, .token = main, .obligations = &.{"builtin-effects"}, .unexamined = true };
         return .{ .name = name, .token = main, .obligations = kinds };
     }
     var buf: [1]Ast.Node.Index = undefined;
