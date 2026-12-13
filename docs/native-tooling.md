@@ -30,6 +30,11 @@ and `--module NAME=relative/path.zig` for a self-contained named module.
 the working directory. Capture accepts `--mode Debug`, `ReleaseSafe`, and
 `ReleaseFast`. Translation currently admits ReleaseFast AIR.
 
+If capture reports a missing root, compare the qualified name with the
+captured functions listed in the error. Zig can skip an unreferenced
+`pub fn`. An exported driver that calls the function makes it reachable.
+Keep the original function as the requested root.
+
 Translation publishes `Generated.lean` and `manifest.json` together after
 every selected root passes. Read the executable functions at the top of
 `Generated.lean`. Each binding occupies one line, and indentation shows

@@ -516,7 +516,7 @@ test "capture orchestration binds toolchain and source bytes, compares objects, 
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "toolchain.json", .data = try ctx.json(toolchain) });
     const report_path = try std.fs.path.join(ctx.allocator, &.{ path, "toolchain.json" });
     const source_path = try std.fs.path.join(ctx.allocator, &.{ path, "fixture.zig" });
-    for ([_][]const u8{ "success", "object-mismatch", "source-change" }) |behavior| {
+    for ([_][]const u8{ "success", "object-mismatch", "source-change", "empty-air", "missing-root" }) |behavior| {
         var environment = std.process.Environ.Map.init(ctx.allocator);
         try environment.put("ZEAN_FIXTURE_MODE", behavior);
         const output = try std.fs.path.join(ctx.allocator, &.{ path, behavior });
@@ -524,7 +524,7 @@ test "capture orchestration binds toolchain and source bytes, compares objects, 
             .toolchain = report_path,
             .source = source_path,
             .output = output,
-            .roots = &.{"fixture.add"},
+            .roots = if (std.mem.eql(u8, behavior, "missing-root")) &.{ "fixture.add", "fixture.typo" } else &.{"fixture.add"},
             .environment = &environment,
             .target = .{ .triple = "aarch64-macos.15.0...15.0", .cpu = "apple_m1" },
         });
@@ -534,6 +534,16 @@ test "capture orchestration binds toolchain and source bytes, compares objects, 
         } else try std.testing.expectError(error.InvalidInput, result);
         const saved = try ctx.parse(try ctx.read(std.testing.io, try std.fs.path.join(ctx.allocator, &.{ output, "report.json" }), 1024 * 1024));
         try std.testing.expect(z.common.tag(saved, "status", if (std.mem.eql(u8, behavior, "success")) "captured" else "failed"));
+        if (std.mem.eql(u8, behavior, "empty-air") or std.mem.eql(u8, behavior, "missing-root")) {
+            const expected = if (std.mem.eql(u8, behavior, "empty-air"))
+                "missing requested AIR root 'fixture.add' (captured functions: none)"
+            else
+                "missing requested AIR root 'fixture.typo' (captured functions: 'fixture.add')";
+            try std.testing.expect(std.mem.startsWith(u8, ctx.diagnostic, expected));
+            try std.testing.expect(z.common.tag(saved, "error", ctx.diagnostic));
+            try std.testing.expect(z.common.flag(saved, "captureComplete", false));
+            continue;
+        }
         const receipt = try ctx.parse(try ctx.read(std.testing.io, try std.fs.path.join(ctx.allocator, &.{ output, "ordinary.process.json" }), 65536));
         try std.testing.expect(z.common.tag(receipt, "status", "completed") and try ctx.integer(try ctx.field(receipt, "exitCode")) == 0);
         for ([_][]const u8{ "ordinary.process.json", "capture.process.json" }) |name| {

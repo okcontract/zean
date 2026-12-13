@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Missing AIR root errors now name the missing roots, list captured functions
+  and explain how to make Zig analyze an unreferenced function. [#10](https://github.com/okcontract/zean/issues/10)
+
 ## 0.2.2
 
 ### Project workflow
