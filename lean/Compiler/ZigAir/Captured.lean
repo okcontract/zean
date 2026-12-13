@@ -790,6 +790,29 @@ private def spillFields (lift : Prim → P) (table : List Raw) (id : Nat) (inst 
     .bind address (.pointer true false ty) (lift (.fieldPointer (.local dest) offset))
       (.bind storeId (.scalar .unit) (lift (.store (.local address) (.local (fieldRegister source i)))) rest)) next)
 
+/-- A static call to the pinned default panic handler followed immediately
+by unreach. The fault observes no handler I/O or trace contents. -/
+private def panicTerminal (table tail : List Raw) (inst : Raw) : Option Unit := do
+  let .object fields := inst | none
+  let callee ← inst.get "callee"
+  let identity ← callee.get "identity"
+  let .object calleeFields := callee | none
+  let .object identityFields := identity | none
+  require (fields.length == 6 && calleeFields.length == 2 && identityFields.length == 3 &&
+    callee.textAt "kind" == some "function" && identity.textAt "name" == some "debug.defaultPanic" &&
+    identity.textAt "sourceFile" == some "debug.zig" && identity.textAt "sourceSha256" ==
+      some "98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59")
+  let noreturnType := Raw.object [("kind", .string "noreturn")]
+  let [message, trace] ← inst.listAt "arguments" | none
+  require ((← inst.get "type").equal 2 noreturnType &&
+    message.equal 2 (.object [("kind", .string "constantPanicMessage")]) &&
+    trace.equal 2 (.object [("kind", .string "nullTraceAddress")]))
+  let [raw] := tail | none
+  let id ← raw.natural
+  let stop@(.object stopFields) ← table[id]? | none
+  require (stopFields.length == 4 && stop.natAt "index" == some id && stop.textAt "tag" == some "unreach" &&
+    stop.boolAt "payloadVisited" == some true && (← stop.get "type").equal 2 noreturnType)
+
 /-- Fuel bounds parsing, not program execution. Each recursive call consumes a
 unit, including sequential operations and nested control. No instruction is
 removed based on the liveness of its result. -/
@@ -804,6 +827,12 @@ def bodyWith (mapping : List Nat) (lift : Prim → P) (operation : Raw → Optio
     require (inst.get "unsupportedPayload" |>.isNone)
     let tag ← inst.textAt "tag"
     let code ← match tag with
+      | "call" => do
+        if (← inst.get "type").textAt "kind" == some "noreturn" then
+          panicTerminal table tail inst
+          pure (.bind id (.scalar .unit) (lift (.scalar .panic)) (.ret (.constant (.scalar .unit))))
+        else pure (.bind id (← typeOf 17 (← inst.get "type")) (← operation inst)
+          (← bodyWith mapping lift operation loops table guards fuel tail))
       | "arg" => do
         let raw ← inst.get "type"
         let next ← bodyWith mapping lift operation loops table guards fuel tail

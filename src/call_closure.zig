@@ -102,6 +102,7 @@ pub const Closure = struct {
             if (!c.flag(instruction, "payloadVisited", true)) continue;
             const tag = try ctx.str(try ctx.field(instruction, "tag"));
             if (!c.oneOf(tag, &.{ "call", "call_never_inline", "call_never_tail" })) continue;
+            if (try @import("default_panic.zig").matches(ctx, instruction)) continue;
             const callee = try ctx.field(instruction, "callee");
             try ctx.fields(callee, "kind identity");
             try ctx.require(c.tag(callee, "kind", "function"), "indirect or unsupported callee");

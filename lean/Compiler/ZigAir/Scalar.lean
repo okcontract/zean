@@ -136,6 +136,7 @@ def overflowProjection (op : OverflowOp) (flag : Bool) (left right : Value) : Re
 
 inductive Prim where
   | argument (index : Nat)
+  | panic
   | arithmetic (op : Arithmetic) (mode : Overflow) (left right : Ref)
   | withOverflow (op : OverflowOp) (flag : Bool) (left right : Ref)
   | divideUnsigned (left right : Ref)
@@ -156,6 +157,7 @@ inductive Prim where
 
 def Prim.eval (prim : Prim) (args : List Value) (env : Env) : Result := do
   match prim with
+  | .panic => .error .safetyPanic
   | .argument index =>
     match args[index]? with
     | none => .error .malformed

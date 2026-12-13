@@ -988,6 +988,23 @@ pub const Decoder = struct {
         return self.prepend(.{ .id = index, .ty = "(.scalar .unit)", .child = if (self.profile.hasCalls()) "(.memory .unreachable)" else ".unreachable" }, "(.ret (.constant (.scalar .unit)))");
     }
 
+    // The call and its required unreach form a single terminal fault. Keep
+    // all prior binds, and account for the terminator's ownership explicitly.
+    fn panicTerminal(self: *Decoder, index: usize, tail: []const Value) Error![]const u8 {
+        const ctx = self.ctx;
+        const scalar = self.profile == .scalar;
+        try ctx.require(self.options.extension == .none and (scalar or self.profile == .memory or self.profile == .loops or self.profile.hasCalls()), "panic requires a scalar, memory, loop or call profile");
+        try ctx.require(tail.len == 1, "panic must end its block with unreach");
+        const next = try ctx.nat(tail[0], self.instructions.len - 1);
+        const end = self.instructions[next];
+        try ctx.fields(end, "index tag payloadVisited type");
+        try ctx.require(!self.visited[next] and self.guards[next] == null and c.tag(end, "tag", "unreach") and c.flag(end, "payloadVisited", true) and
+            (try types.parse(ctx, try ctx.field(end, "type"), self.profile, 0)).* == .noreturn, "invalid panic terminator");
+        self.visited[next] = true;
+        const op = if (self.profile.hasCalls()) "(.memory (.scalar .panic))" else try self.scalarPrimitive(".panic");
+        return self.prepend(.{ .id = index, .ty = if (scalar) ".unit" else "(.scalar .unit)", .child = op }, if (scalar) "(.ret (.constant .unit))" else "(.ret (.constant (.scalar .unit)))");
+    }
+
     fn body(self: *Decoder, indices_value: Value, incoming: Env, labels: Labels, depth: usize) Error![]const u8 {
         return self.bodyIndices(try self.ctx.array(indices_value), incoming, labels, depth);
     }
@@ -1093,6 +1110,10 @@ pub const Decoder = struct {
             const ty = if (zero_field != null) try ctx.make(Ty, .unit) else if (eq(u8, tag, "arg")) try types.parameterType(ctx, raw_type, self.profile) else try types.parse(ctx, raw_type, self.profile, 0);
             const base = "index tag payloadVisited type ";
             try self.before(index, env, &prefixes);
+            if (try @import("default_panic.zig").matches(ctx, inst)) {
+                terminal = try self.panicTerminal(index, indices[position + 1 ..]);
+                break;
+            }
             if ((self.profile == .memory or self.profile == .loops or self.profile.hasCalls()) and c.oneOf(tag, &.{ "store", "store_safe" }) and try self.spillRecord(&prefixes, index, inst, ty, env)) {
                 env[index] = ty;
                 continue;

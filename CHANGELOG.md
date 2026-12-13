@@ -9,6 +9,8 @@
 - Fresh AIR now preserves both the wrapped integer and the `u1` overflow
   flag for addition, subtraction, multiplication and left shift. Rebuild the
   instrumented compiler and recapture affected functions. [#8](https://github.com/okcontract/zean/issues/8)
+- A reached `@panic` with a constant message and Zig's default handler now
+  produces a terminal safety fault, including in recursive calls. [#8](https://github.com/okcontract/zean/issues/8)
 
 ## 0.2.2
 

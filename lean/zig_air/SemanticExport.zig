@@ -614,6 +614,28 @@ fn collectBodyEntries(air: *const Air, gpa: std.mem.Allocator) !std.bit_set.Dyna
     return visited;
 }
 
+// The panic fault does not inspect message bytes. Mark only a defined,
+// compile-time byte slice and a null trace address. Runtime arguments,
+// alternate handlers and coerced functions keep the normal call encoding.
+fn constantPanic(callee: Air.Inst.Ref, args: []const Air.Inst.Ref, zcu: *Zcu) bool {
+    if (args.len != 2 or callee == .none or args[0] == .none or args[1] == .none) return false;
+    const ip = &zcu.intern_pool;
+    const func = switch (ip.indexToKey(callee.toInterned() orelse return false)) {
+        .func => |func| func,
+        else => return false,
+    };
+    if (func.ty != func.uncoerced_ty or func.generic_owner != .none or
+        !std.mem.eql(u8, ip.getNav(func.owner_nav).fqn.toSlice(ip), "debug.defaultPanic")) return false;
+    const msg = Value.fromInterned(args[0].toInterned() orelse return false);
+    const addr = Value.fromInterned(args[1].toInterned() orelse return false);
+    const slice = msg.typeOf(zcu);
+    const optional = addr.typeOf(zcu);
+    return !msg.isUndef(zcu) and slice.isSlice(zcu) and slice.isConstPtr(zcu) and
+        slice.childType(zcu).toIntern() == .u8_type and ip.indexToKey(msg.toIntern()) == .slice and
+        !addr.isUndef(zcu) and optional.zigTypeTag(zcu) == .optional and
+        optional.optionalChild(zcu).toIntern() == .usize_type and addr.isNull(zcu);
+}
+
 fn writeInstruction(w: *Writer, air: *const Air, index: Air.Inst.Index, visited: bool, zcu: *Zcu) Writer.Error!void {
     const inst = air.instructions.get(@backingInt(index));
     try w.print("{{\"index\":{d},\"tag\":", .{@backingInt(index)});
@@ -646,7 +668,11 @@ fn writeInstruction(w: *Writer, air: *const Air, index: Air.Inst.Index, visited:
             try w.writeAll(",\"callee\":");
             try writeRef(w, call.callee, zcu);
             try w.writeAll(",\"arguments\":[");
-            for (call.args, 0..) |arg, i| {
+            if (inst.tag == .call and constantPanic(call.callee, call.args, zcu)) {
+                try json(w, .{ .kind = "constantPanicMessage" });
+                try w.writeByte(',');
+                try json(w, .{ .kind = "nullTraceAddress" });
+            } else for (call.args, 0..) |arg, i| {
                 if (i != 0) try w.writeByte(',');
                 try writeRef(w, arg, zcu);
             }

@@ -47,6 +47,15 @@ profiles reject volatile and atomic accesses. [Call machine](call-machine.md) ·
 
 ## Operation checks
 
+Fresh captures distinguish a constant panic message and null trace address.
+For the pinned Zig 0.17.1 `debug.defaultPanic` declaration, a direct
+`noreturn` call with those operands followed by `unreach` becomes a terminal
+`safetyPanic` fault. Translation checks the retained `debug.zig` against its
+pinned hash. Earlier operations still run, and earlier writes remain visible.
+The model stops before the handler's I/O and stack tracing. Dynamic messages,
+custom handlers and older captures with missing operand information do not
+qualify for this rule.
+
 | Operation | What translation preserves and checks |
 | --- | --- |
 | Arguments and constants | Exact runtime index, scalar type, value, and SSA identity |
