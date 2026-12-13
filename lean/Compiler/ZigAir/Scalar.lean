@@ -116,9 +116,28 @@ Zero-width left operands are rejected separately. -/
 def shiftCountWidth (width : Nat) : Nat :=
   if width ≤ 1 then 0 else (width - 1).log2 + 1
 
+inductive OverflowOp where | add | sub | mul | shl deriving DecidableEq, Repr
+
+/-- The two projections use the same unbounded result. In particular, the
+overflow bit is computed before reducing the result to the operand width. -/
+def overflowProjection (op : OverflowOp) (flag : Bool) (left right : Value) : Result := do
+  let .int s n x := left | .error .malformed
+  let .int t m y := right | .error .malformed
+  if !left.valid || !right.valid || n == 0 then return ← .error .malformed
+  let raw ← match op with
+    | .shl =>
+      if !t && m == shiftCountWidth n && y.toNat < n then pure (x * 2 ^ y.toNat)
+      else .error .malformed
+    | _ =>
+      if s != t || n != m then .error .malformed
+      else pure (if op = .add then x + y else if op = .sub then x - y else x * y)
+  if flag then .ok (.int false 1 (if (Ty.int s n).contains raw then 0 else 1))
+  else integer s n raw .wrapping
+
 inductive Prim where
   | argument (index : Nat)
   | arithmetic (op : Arithmetic) (mode : Overflow) (left right : Ref)
+  | withOverflow (op : OverflowOp) (flag : Bool) (left right : Ref)
   | divideUnsigned (left right : Ref)
   | extremum (maximum : Bool) (left right : Ref)
   | bitAnd (left right : Ref)
@@ -141,6 +160,8 @@ def Prim.eval (prim : Prim) (args : List Value) (env : Env) : Result := do
     match args[index]? with
     | none => .error .malformed
     | some value => if value.valid then .ok value else .error .malformed
+  | .withOverflow op flag left right =>
+    overflowProjection op flag (← left.eval env) (← right.eval env)
   | .arithmetic op mode left right =>
     let .int s n x ← left.eval env | .error .malformed
     let .int t m y ← right.eval env | .error .malformed

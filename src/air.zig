@@ -1006,6 +1006,26 @@ pub const Decoder = struct {
     }
 
     const RecordSource = struct { id: usize, ty: *const Ty };
+    fn overflow(self: *Decoder, prefixes: *std.ArrayList(Prefix), index: usize, inst: Value, tag: []const u8, env: Env) Error!*const Ty {
+        const ctx = self.ctx;
+        try ctx.require(self.options.extension == .none and (self.profile == .memory or self.profile == .loops or self.profile.hasCalls()), "overflow pairs require memory, loops or a call profile");
+        try ctx.fields(inst, "index tag payloadVisited type lhs rhs");
+        const pair = try types.overflowPair(ctx, try ctx.field(inst, "type"));
+        const fields = pair.structure.fields;
+        const left = try self.reference(try ctx.field(inst, "lhs"), env, true);
+        const right = try self.reference(try ctx.field(inst, "rhs"), env, true);
+        try ctx.require(Ty.same(left.ty, fields[0].ty.stored), "overflow result changes operand type");
+        const shift = eq(u8, tag, "shl_with_overflow");
+        try ctx.require(if (shift) right.ty.isInt(false, 16 - @clz(left.ty.int.bits - 1)) else Ty.same(left.ty, right.ty), "invalid overflow operand type");
+        // Both projections run at the original AIR instruction. No memory
+        // or other effect can intervene between the pure computations.
+        for (fields, 0..) |field, i| {
+            const op = try ctx.fmt("(.scalar (.withOverflow .{s} {s} {s} {s}))", .{ tag[0..3], c.boolText(i == 1), left.text, right.text });
+            try self.bindMemory(prefixes, fieldRegister(index, i), try field.ty.stored.lean(ctx, .memory), op);
+        }
+        return pair;
+    }
+
     fn recordSource(self: *Decoder, value: Value, env: Env) Error!?RecordSource {
         const id = (try self.refId(value)) orelse return null;
         const ty = env[id] orelse return null;
@@ -1056,8 +1076,15 @@ pub const Decoder = struct {
             errdefer if (ctx.diagnostic.ptr != previous.ptr and !std.mem.startsWith(u8, ctx.diagnostic, prefix)) {
                 ctx.diagnostic = std.fmt.allocPrint(ctx.allocator, prefix ++ "{d} ({s}) rejected. {s}", .{ index, tag, ctx.diagnostic }) catch ctx.diagnostic;
             };
+            const overflow_pair = c.oneOf(tag, &.{ "add_with_overflow", "sub_with_overflow", "mul_with_overflow", "shl_with_overflow" });
+            if (overflow_pair and c.get(inst, "unsupportedPayload") != null) return ctx.fail("overflow operands are missing. Recapture with the updated --fresh-air toolchain", .{});
             try ctx.require(c.flag(inst, "payloadVisited", true) and c.get(inst, "unsupportedPayload") == null, "unsupported or unvisited AIR body instruction");
             try @import("admission.zig").require(ctx, tag);
+            if (overflow_pair) {
+                try self.before(index, env, &prefixes);
+                env[index] = try self.overflow(&prefixes, index, inst, tag, env);
+                continue;
+            }
             const zero_field = if (self.options.extension == .none and (self.profile == .memory or self.profile == .loops or self.profile.hasCalls()))
                 try self.zeroFieldPrimitive(inst, tag, env)
             else

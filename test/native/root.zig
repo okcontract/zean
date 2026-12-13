@@ -36,6 +36,10 @@ test "native byte moves allow overlap in either direction" {
 }
 const fixtures = @import("fixtures.zig");
 
+test "overflow pairs retain both projections and validate operands and layout" {
+    try @import("overflow.zig").controls();
+}
+
 test "versioned admission vocabulary is closed and records its evidence boundary" {
     try @import("admission.zig").controls();
 }

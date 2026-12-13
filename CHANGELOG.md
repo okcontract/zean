@@ -6,6 +6,9 @@
   and explain how to make Zig analyze an unreferenced function. [#10](https://github.com/okcontract/zean/issues/10)
 - The certified memory, loop and call profiles accept flat struct parameters
   passed by value, including `extern struct { p: [*]const u8, n: usize }`. [#9](https://github.com/okcontract/zean/issues/9)
+- Fresh AIR now preserves both the wrapped integer and the `u1` overflow
+  flag for addition, subtraction, multiplication and left shift. Rebuild the
+  instrumented compiler and recapture affected functions. [#8](https://github.com/okcontract/zean/issues/8)
 
 ## 0.2.2
 

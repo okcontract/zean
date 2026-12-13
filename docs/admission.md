@@ -51,6 +51,7 @@ profiles reject volatile and atomic accesses. [Call machine](call-machine.md) ·
 | --- | --- |
 | Arguments and constants | Exact runtime index, scalar type, value, and SSA identity |
 | Arithmetic and casts | Width, signedness, overflow mode, and reached arithmetic faults |
+| Overflow builtins | The memory, loop and call profiles check the runtime pair layout for 8, 16, 32 and 64-bit signed and unsigned integers. Both the wrapped result and the `u1` overflow bit are evaluated at the original instruction, even if unused. Left shift requires the matching unsigned shift count. Older captures lack the operands and require a fresh capture. |
 | Integer minimum and maximum | Equal integer types and the selected operation. Floating-point variants reject. |
 | Stack allocation | Fresh lifetime, uninitialized typed storage, and modeled exhaustion |
 | Loads and stores | Access order, liveness, type, initialization for reads, and permissions for writes |

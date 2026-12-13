@@ -210,7 +210,12 @@ pub const Ty = union(enum) {
             .unit => .{ 0, 1 },
             .boolean => .{ 1, 1 },
             .optional_byte => .{ 2, 1 },
-            .int => |v| if (c.oneOf(try ctx.fmt("{d}", .{v.bits}), &.{ "8", "16", "32", "64" })) .{ v.bits / 8, v.bits / 8 } else if (!v.signed and v.bits == 256) .{ 32, 16 } else ctx.fail("unsupported memory layout", .{}),
+            .int => |v| switch (v.bits) {
+                8, 16, 32, 64 => .{ v.bits / 8, v.bits / 8 },
+                1 => if (!v.signed) .{ 1, 1 } else ctx.fail("unsupported memory layout", .{}),
+                256 => if (!v.signed) .{ 32, 16 } else ctx.fail("unsupported memory layout", .{}),
+                else => ctx.fail("unsupported memory layout", .{}),
+            },
             .pointer => .{ target.pointer_bytes, target.pointer_alignment },
             .slice => .{ 2 * target.pointer_bytes, target.pointer_alignment },
             .aligned => |v| v.child.layout(ctx),
@@ -449,6 +454,30 @@ pub fn parameterType(ctx: *Context, value: Value, profile: Profile) Error!*const
     return ty;
 }
 
+pub fn overflowPair(ctx: *Context, value: Value) Error!*const Ty {
+    try ctx.fields(value, "kind layout fields");
+    const fields = try ctx.array(try ctx.field(value, "fields"));
+    try ctx.require(c.tag(value, "kind", "overflowPair") and fields.len == 2, "expected a runtime overflow pair");
+    const result = try ctx.allocator.alloc(Ty.Field, 2);
+    var bytes: u64 = 0;
+    for (fields, 0..) |field, i| {
+        try ctx.fields(field, "index offset type");
+        const ty = try parse(ctx, try ctx.field(field, "type"), .scalar, 0);
+        try ctx.require(try ctx.nat(try ctx.field(field, "index"), 1) == i and try ctx.nat(try ctx.field(field, "offset"), 8) == bytes, "invalid overflow pair field");
+        result[i] = .{ .name = if (i == 0) "0" else "1", .offset = bytes, .ty = .{ .stored = ty } };
+        if (i == 0) {
+            try ctx.require(ty.* == .int and switch (ty.int.bits) {
+                8, 16, 32, 64 => true,
+                else => false,
+            }, "unsupported overflow integer width");
+            bytes = ty.int.bits / 8;
+        } else try ctx.require(ty.isInt(false, 1), "overflow flag must be u1");
+    }
+    try checkLayout(ctx, try ctx.field(value, "layout"), .{ 2 * bytes, bytes });
+    // Named structs cannot have an empty identity. Tuples are structural.
+    return ctx.make(Ty, .{ .structure = .{ .name = "", .source = "", .sha = "", .container = "tuple", .size = 2 * bytes, .alignment = bytes, .fields = result } });
+}
+
 pub fn parse(ctx: *Context, value: Value, profile: Profile, depth: usize) Error!*const Ty {
     if (depth > 16 or value != .object) return ctx.fail("type depth or shape", .{});
     if (c.tag(value, "kind", "int")) {
@@ -458,6 +487,7 @@ pub fn parse(ctx: *Context, value: Value, profile: Profile, depth: usize) Error!
         return ctx.make(Ty, .{ .int = .{ .signed = std.mem.eql(u8, signedness, "signed"), .bits = @intCast(try ctx.nat(try ctx.field(value, "bits"), 512)) } });
     }
     if (profile == .memory or profile == .loops or profile.hasCalls()) {
+        if (depth > 0 and c.tag(value, "kind", "overflowPair")) return overflowPair(ctx, value);
         if (c.tag(value, "kind", "optionalScalar")) {
             try ctx.fields(value, "kind child layout");
             const child = try parse(ctx, try ctx.field(value, "child"), profile, depth + 1);

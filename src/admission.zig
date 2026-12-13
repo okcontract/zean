@@ -15,6 +15,7 @@ pub const Operation = struct {
 };
 // Exact tokens, never prefixes. A listed tag still requires all decoder checks.
 pub const operations = [_]Operation{
+    .{ .name = "overflow_pair", .tags = "add_with_overflow sub_with_overflow mul_with_overflow shl_with_overflow", .obligations = "operand widths and signedness, runtime pair, checked ABI offsets and u1 flag", .interpretation = "Scalar.Prim.withOverflow", .controls = "test/native/overflow.zig" },
     .{ .name = "argument", .tags = "arg", .obligations = "signature, runtime parameter map, SSA ownership", .interpretation = "MemoryAir.Prim.argument", .controls = "test/native/cases/air.zig" },
     .{ .name = "arithmetic", .tags = "add sub mul add_safe sub_safe mul_safe add_wrap sub_wrap mul_wrap", .obligations = "widths, signedness, overflow mode, reached dead results", .interpretation = "Scalar.Arithmetic.eval", .controls = "test/native/cases/air.zig" },
     .{ .name = "unsigned_division", .tags = "div_trunc", .obligations = "matching positive-width unsigned operands and result, nonzero divisor", .interpretation = "Scalar.Prim.eval", .controls = "test/native/bulk_copy.zig" },

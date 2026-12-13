@@ -217,6 +217,16 @@ def typeOf : Nat → Raw → Option Ty
       pure ty
     | "enum" => opaqueEnum raw
     | "finiteEnum" => finiteEnum raw
+    | "overflowPair" =>
+      let [value, flag] ← raw.listAt "fields" | none
+      let .scalar (int@(.int _ bits)) ← typeOf fuel (← value.get "type") | none
+      let bytes := bits / 8
+      require ([8, 16, 32, 64].contains bits && (← typeOf fuel (← flag.get "type")) == .scalar (.int false 1) &&
+        value.natAt "index" == some 0 && flag.natAt "index" == some 1 &&
+        value.natAt "offset" == some 0 && flag.natAt "offset" == some bytes)
+      let ty := Ty.aggregate "" ⟨2 * bytes, bytes⟩ [(0, .scalar int), (bytes, .scalar (.int false 1))]
+      layoutMatches (← raw.get "layout") ty
+      pure ty
     | "struct" =>
       require (["auto", "extern"].contains (← raw.textAt "containerLayout"))
       let identity ← raw.get "identity"
@@ -740,6 +750,28 @@ private def localDestinations (code : Control.Code Ty P Ref loops) (blocks repea
   | .repeat _ target => repeats.contains target
   | .ret _ => true
 
+private def overflowOp : String → Option Scalar.OverflowOp
+  | "add_with_overflow" => some .add
+  | "sub_with_overflow" => some .sub
+  | "mul_with_overflow" => some .mul
+  | "shl_with_overflow" => some .shl
+  | _ => none
+
+private def bindOverflow (lift : Prim → P) (table : List Raw) (id : Nat) (inst : Raw)
+    (next : Control.Code Ty P Ref loops) : Option (Control.Code Ty P Ref loops) := do
+  let op ← overflowOp (← inst.textAt "tag")
+  let raw ← inst.get "type"
+  require (raw.textAt "kind" == some "overflowPair")
+  let [(_, ty@(.scalar (.int _ bits))), (_, flag)] ← splitFields raw | none
+  let lhs ← inst.get "lhs"
+  let rhs ← inst.get "rhs"
+  let expected := if op = .shl then Ty.scalar (.int false (Scalar.shiftCountWidth bits)) else ty
+  require ((← referenceType table lhs) == ty && (← referenceType table rhs) == expected)
+  let left ← scalarRef lhs
+  let right ← scalarRef rhs
+  pure (.bind (fieldRegister id 0) ty (lift (.scalar (.withOverflow op false left right)))
+    (.bind (fieldRegister id 1) flag (lift (.scalar (.withOverflow op true left right))) next))
+
 private def spillFields (lift : Prim → P) (table : List Raw) (id : Nat) (inst raw : Raw)
     (next : Control.Code Ty P Ref loops) : Option (Control.Code Ty P Ref loops) := do
   let .local source ← reference (← inst.get "rhs") | none
@@ -747,7 +779,9 @@ private def spillFields (lift : Prim → P) (table : List Raw) (id : Nat) (inst 
   let allocation ← table[dest]?
   let ptr ← allocation.get "type"
   let .pointer true false _ ← typeOf 17 ptr | none
-  require ((← table[source]?).textAt "tag" == some "arg" && allocation.textAt "tag" == some "alloc" &&
+  let tag ← (← table[source]?).textAt "tag"
+  require ((if raw.textAt "kind" == some "overflowPair" then (overflowOp tag).isSome else tag == "arg") &&
+    allocation.textAt "tag" == some "alloc" &&
     (← ptr.get "child").equal 128 raw && (← typeOf 17 (← inst.get "type")) == .scalar .unit)
   let fields ← splitFields raw
   pure (fields.zipIdx.foldr (fun ((offset, ty), i) rest =>
@@ -781,10 +815,12 @@ def bodyWith (mapping : List Nat) (lift : Prim → P) (operation : Raw → Optio
           pure (fields.zipIdx.foldr (fun ((_, ty), i) rest =>
             .bind (fieldRegister id i) ty (lift (.argument (base + i))) rest) next)
         else pure (.bind id (← typeOf 17 raw) (← operation inst) next)
+      | "add_with_overflow" | "sub_with_overflow" | "mul_with_overflow" | "shl_with_overflow" =>
+        bindOverflow lift table id inst (← bodyWith mapping lift operation loops table guards fuel tail)
       | "store" | "store_safe" => do
         let next ← bodyWith mapping lift operation loops table guards fuel tail
         let source := referenceTypeRaw table (← inst.get "rhs")
-        if (source >>= (·.textAt "kind")) == some "struct" then
+        if [some "struct", some "overflowPair"].contains (source >>= (·.textAt "kind")) then
           spillFields lift table id inst (← source) next
         else pure (.bind id (← typeOf 17 (← inst.get "type")) (← operation inst) next)
       | "ret" | "ret_safe" => do
