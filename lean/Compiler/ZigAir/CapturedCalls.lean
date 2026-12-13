@@ -29,12 +29,12 @@ def decode : Nat → (loops : Bool) → List Raw → Raw → Option (MemoryCall.
         let identity ← callee.get "identity"
         let [record] := closure.filter (sameIdentity · identity) | none
         let target ← decode fuel false closure record
-        let arguments ← callArguments inst (← (← record.get "signature").listAt "parameters")
+        let arguments ← callArguments input.table inst (← (← record.get "signature").listAt "parameters")
         require (arguments.length == target.parameters.length &&
           (← typeOf 17 (← inst.get "type")) == target.returnType)
         pure (.call target.target arguments)
       else pure (.memory (← primitive input.mapping inst input.table))
-    let code ← bodyWith MemoryCall.Prim.memory operation loops input.table input.guards 1024 input.root
+    let code ← bodyWith input.mapping MemoryCall.Prim.memory operation loops input.table input.guards 1024 input.root
     pure ⟨input.parameters, input.returnType, code⟩
 
 theorem interpretation_eq (raw : Raw) (closure : List Raw) (program : MemoryCall.Program loops)

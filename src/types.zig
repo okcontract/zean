@@ -95,7 +95,7 @@ pub const Ty = union(enum) {
     array: struct { len: u64, child: *const Ty },
     aligned: struct { alignment: u64, child: *const Ty },
     enumeration: Enumeration,
-    structure: struct { name: []const u8, source: []const u8, sha: []const u8, size: u64, alignment: u64, fields: []const Field },
+    structure: struct { name: []const u8, source: []const u8, sha: []const u8, container: []const u8, size: u64, alignment: u64, fields: []const Field },
 
     pub const Enumeration = struct {
         declaration: Value,
@@ -180,6 +180,7 @@ pub const Ty = union(enum) {
             .enumeration => |v| c.equal(v.declaration, b.enumeration.declaration),
             .structure => |v| blk: {
                 const w = b.structure;
+                if (!std.mem.eql(u8, v.container, w.container)) break :blk false;
                 if (!std.mem.eql(u8, v.name, w.name) or !std.mem.eql(u8, v.source, w.source) or !std.mem.eql(u8, v.sha, w.sha) or v.size != w.size or v.alignment != w.alignment or v.fields.len != w.fields.len) break :blk false;
                 for (v.fields, w.fields) |x, y| if (!x.same(y)) break :blk false;
                 break :blk true;
@@ -434,6 +435,20 @@ fn checkEnumText(ctx: *Context, value: []const u8) Error!void {
     for (value) |byte| try ctx.require(!std.ascii.isControl(byte), "unsupported enum declaration control character");
 }
 
+/// Only parameters are split into fields. Result types, arbitrary struct
+/// registers and whole-object loads keep the ordinary admission rules.
+pub fn parameterType(ctx: *Context, value: Value, profile: Profile) Error!*const Ty {
+    if (!c.tag(value, "kind", "struct") or profile == .aggregate) return parse(ctx, value, profile, 0);
+    try ctx.require(profile == .memory or profile == .loops or profile.hasCalls(), "by-value struct parameters require memory, loops, calls or aggregate");
+    const ty = try parse(ctx, value, profile, 1);
+    for (ty.structure.fields) |field| {
+        try ctx.require(field.ty == .stored, "by-value structs require stored fields");
+        const child = field.ty.stored;
+        try ctx.require(child.* == .int or child.* == .boolean or child.* == .pointer, "by-value structs require flat integer, boolean or pointer fields");
+    }
+    return ty;
+}
+
 pub fn parse(ctx: *Context, value: Value, profile: Profile, depth: usize) Error!*const Ty {
     if (depth > 16 or value != .object) return ctx.fail("type depth or shape", .{});
     if (c.tag(value, "kind", "int")) {
@@ -528,7 +543,7 @@ pub fn parse(ctx: *Context, value: Value, profile: Profile, depth: usize) Error!
             has_storage = true;
         }
         try ctx.require(has_storage, "aggregate has no stored field");
-        return ctx.make(Ty, .{ .structure = .{ .name = name, .source = source, .sha = sha, .size = size, .alignment = alignment, .fields = result } });
+        return ctx.make(Ty, .{ .structure = .{ .name = name, .source = source, .sha = sha, .container = try ctx.str(try ctx.field(value, "containerLayout")), .size = size, .alignment = alignment, .fields = result } });
     }
     const kind = try ctx.str(try ctx.field(value, "kind"));
     if (std.mem.eql(u8, kind, "unsupported")) {

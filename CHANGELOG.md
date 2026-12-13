@@ -4,6 +4,8 @@
 
 - Missing AIR root errors now name the missing roots, list captured functions
   and explain how to make Zig analyze an unreferenced function. [#10](https://github.com/okcontract/zean/issues/10)
+- The certified memory, loop and call profiles accept flat struct parameters
+  passed by value, including `extern struct { p: [*]const u8, n: usize }`. [#9](https://github.com/okcontract/zean/issues/9)
 
 ## 0.2.2
 

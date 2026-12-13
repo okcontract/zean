@@ -46,6 +46,14 @@ With `zig build run` from the Zean checkout, `--certify` checks the emitted
 theorem before publication. Standalone project generation emits certificates
 for the caller to check with Lake. [Admission](admission.md)
 
+The `memory`, `loops` and call profiles accept flat by-value structs with
+stored integer, boolean or pointer fields. Supply the model arguments in
+declaration order. For example, `extern struct { p: [*]const u8, n: usize }`
+contributes two arguments, the pointer and then the length. Both decoders
+check the layout and use captured field offsets for stack spills. Forwarding
+the argument to a matching parameter is supported. Whole-struct loads,
+returns and nested by-value records still require the `aggregate` profile.
+
 ## Inspect and replay
 
 | Command | Use |

@@ -13,6 +13,11 @@ const eq = std.mem.eql;
 const unit_type: Ty = .unit;
 const maximum_instructions = 1024;
 const maximum_switch_ranges = 256;
+// Above the complete switch/guard range. Each instruction owns up to
+// 64 pairs of temporaries (field address and store, or argument value).
+fn fieldRegister(index: usize, ordinal: usize) usize {
+    return (1 << 20) + index * 128 + ordinal * 2;
+}
 pub const Extension = enum { none, assertion, hash_update, scalar_view, slice_view };
 pub const Options = struct {
     guard_sources: ?*const @import("guard_sources.zig").Identities = null,
@@ -210,7 +215,7 @@ pub const Decoder = struct {
         for (params, 0..) |value, index| {
             if (profile.hasCalls() and try types.isSingletonParameter(ctx, value)) continue;
             parameter_buffer[stored] = .{
-                .ty = try types.parse(ctx, value, profile, 0),
+                .ty = try types.parameterType(ctx, value, profile),
                 .source_index = if (options.source_parameters) |mapping| mapping[index] else index,
             };
             stored += 1;
@@ -335,6 +340,7 @@ pub const Decoder = struct {
             try ctx.fields(value, "kind index");
             const index = try ctx.nat(try ctx.field(value, "index"), self.instructions.len - 1);
             const ty = env[index] orelse return ctx.fail("AIR reference is not dominated by its definition", .{});
+            try ctx.require(self.profile == .aggregate or ty.* != .structure, "by-value structs require a stack spill or matching call parameter");
             return .{ .ty = ty, .text = try ctx.fmt("(.local {d})", .{index}) };
         }
         if (self.options.extension == .slice_view and c.tag(value, "kind", "emptySlice")) {
@@ -506,8 +512,15 @@ pub const Decoder = struct {
                     try types.checkSingletonValue(ctx, argument, parameter);
                     continue;
                 }
+                const expected = try types.parameterType(ctx, parameter, .memory);
+                if (expected.* == .structure) {
+                    const source = (try self.recordSource(argument, env)) orelse return ctx.fail("expected a by-value struct argument", .{});
+                    try ctx.require(Ty.same(source.ty, expected), "struct call argument type mismatch");
+                    for (expected.structure.fields, 0..) |_, i| try texts.append(ctx.allocator, try ctx.fmt("(.local {d})", .{fieldRegister(source.id, i)}));
+                    continue;
+                }
                 const ref = try self.reference(argument, env, false);
-                try ctx.require(Ty.same(ref.ty, try types.parse(ctx, parameter, .memory, 0)), "call argument type mismatch");
+                try ctx.require(Ty.same(ref.ty, expected), "call argument type mismatch");
                 try texts.append(ctx.allocator, ref.text);
             }
             const arguments_text = try std.mem.join(ctx.allocator, ", ", texts.items);
@@ -992,6 +1005,39 @@ pub const Decoder = struct {
             ctx.fmt(".bind {d} {s} {s} <|\n{s}", .{ prefix.id, prefix.ty, prefix.child, rest });
     }
 
+    const RecordSource = struct { id: usize, ty: *const Ty };
+    fn recordSource(self: *Decoder, value: Value, env: Env) Error!?RecordSource {
+        const id = (try self.refId(value)) orelse return null;
+        const ty = env[id] orelse return null;
+        if (ty.* != .structure) return null;
+        try self.ctx.fields(value, "kind index");
+        return .{ .id = id, .ty = ty };
+    }
+
+    fn bindMemory(self: *Decoder, prefixes: *std.ArrayList(Prefix), id: usize, ty: []const u8, operation: []const u8) Error!void {
+        try prefixes.append(self.ctx.allocator, .{ .id = id, .ty = ty, .child = if (self.profile.hasCalls()) try self.ctx.fmt("(.memory {s})", .{operation}) else operation });
+    }
+
+    // Only an exact stack allocation may receive a split store. Each field
+    // retains its captured byte offset, including reordered auto layouts.
+    fn spillRecord(self: *Decoder, prefixes: *std.ArrayList(Prefix), index: usize, inst: Value, ty: *const Ty, env: Env) Error!bool {
+        const ctx = self.ctx;
+        const source = (try self.recordSource(try ctx.field(inst, "rhs"), env)) orelse return false;
+        try ctx.fields(inst, "index tag payloadVisited type lhs rhs");
+        const lhs = try ctx.field(inst, "lhs");
+        const dest = try self.reference(lhs, env, false);
+        const id = (try self.refId(lhs)) orelse return ctx.fail("struct spill requires a stack allocation", .{});
+        try ctx.require(ty.* == .unit and c.tag(self.instructions[id], "tag", "alloc") and isPointer(dest.ty, true, false, source.ty), "struct spill changes its stack owner or layout");
+        const fields = source.ty.structure.fields;
+        for (fields, 0..) |field, i| {
+            const ptr = fieldRegister(index, i);
+            const ptr_type = try ctx.fmt("(.pointer true false {s})", .{try field.ty.stored.lean(ctx, .memory)});
+            try self.bindMemory(prefixes, ptr, ptr_type, try ctx.fmt("(.fieldPointer {s} {d})", .{ dest.text, field.offset }));
+            try self.bindMemory(prefixes, if (i + 1 == fields.len) index else ptr + 1, "(.scalar .unit)", try ctx.fmt("(.store (.local {d}) (.local {d}))", .{ ptr, fieldRegister(source.id, i) }));
+        }
+        return true;
+    }
+
     fn bodyIndices(self: *Decoder, indices: []const Value, incoming: Env, labels: Labels, depth: usize) Error![]const u8 {
         const ctx = self.ctx;
         try ctx.require(indices.len > 0 and depth <= 64, "empty, malformed or too deeply nested AIR body");
@@ -1016,9 +1062,14 @@ pub const Decoder = struct {
                 try self.zeroFieldPrimitive(inst, tag, env)
             else
                 null;
-            const ty = if (zero_field != null) try ctx.make(Ty, .unit) else try types.parse(ctx, try ctx.field(inst, "type"), self.profile, 0);
+            const raw_type = try ctx.field(inst, "type");
+            const ty = if (zero_field != null) try ctx.make(Ty, .unit) else if (eq(u8, tag, "arg")) try types.parameterType(ctx, raw_type, self.profile) else try types.parse(ctx, raw_type, self.profile, 0);
             const base = "index tag payloadVisited type ";
             try self.before(index, env, &prefixes);
+            if ((self.profile == .memory or self.profile == .loops or self.profile.hasCalls()) and c.oneOf(tag, &.{ "store", "store_safe" }) and try self.spillRecord(&prefixes, index, inst, ty, env)) {
+                env[index] = ty;
+                continue;
+            }
             if (c.oneOf(tag, &.{ "memcpy", "memmove" }) and self.profile != .scalar)
                 try self.copyLengthGuard(inst, index, env, &prefixes);
             const direct_call = self.profile.hasCalls() and c.oneOf(tag, &.{ "call", "call_never_inline", "call_never_tail" });
@@ -1053,7 +1104,22 @@ pub const Decoder = struct {
                 try ctx.require(depth == 0 and position == self.arguments and self.arguments < self.parameters.len, "invalid AIR argument prefix");
                 const parameter = self.parameters[self.arguments];
                 try ctx.require(try ctx.nat(try ctx.field(inst, "zirParameterIndex"), 511) == parameter.source_index and Ty.same(ty, parameter.ty), "AIR argument disagrees with signature");
-                primitive = try ctx.fmt("(.argument {d})", .{self.arguments});
+                var slot = self.arguments;
+                if (self.profile != .aggregate) {
+                    for (self.parameters[0..self.arguments]) |prev| {
+                        if (prev.ty.* == .structure) slot += prev.ty.structure.fields.len - 1;
+                    }
+                    if (ty.* == .structure) {
+                        try ctx.require(self.options.extension == .none, "unsupported struct argument extension");
+                        for (ty.structure.fields, 0..) |field, i| {
+                            try self.bindMemory(&prefixes, fieldRegister(index, i), try field.ty.stored.lean(ctx, .memory), try ctx.fmt("(.argument {d})", .{slot + i}));
+                        }
+                        env[index] = ty;
+                        self.arguments += 1;
+                        continue;
+                    }
+                }
+                primitive = try ctx.fmt("(.argument {d})", .{slot});
                 if (self.options.extension == .hash_update) primitive = try ctx.fmt("(.primitive {s})", .{primitive.?});
                 self.arguments += 1;
             } else if (c.oneOf(tag, &.{ "add", "sub", "mul", "add_safe", "sub_safe", "mul_safe", "add_wrap", "sub_wrap", "mul_wrap" })) {
@@ -1231,7 +1297,11 @@ pub const Decoder = struct {
         for (self.guards, self.guard_seen) |guard, seen| try ctx.require(guard == null or seen, "source guard was not executed by the decoded body");
         if (self.options.extension == .slice_view) try ctx.require(self.empty_constants == 1, "sliceAsBytes must retain its empty return");
         var parameters: std.ArrayList([]const u8) = .empty;
-        for (self.parameters) |parameter| try parameters.append(ctx.allocator, try parameter.ty.lean(ctx, self.profile));
+        for (self.parameters) |parameter| {
+            if (self.profile != .aggregate and parameter.ty.* == .structure) {
+                for (parameter.ty.structure.fields) |field| try parameters.append(ctx.allocator, try field.ty.stored.lean(ctx, .memory));
+            } else try parameters.append(ctx.allocator, try parameter.ty.lean(ctx, self.profile));
+        }
         return ctx.fmt("  {{ parameters := [{s}],\n    returnType := {s},\n    body :=\n{s}\n  }}", .{ try std.mem.join(ctx.allocator, ", ", parameters.items), try self.result.lean(ctx, self.profile), try indent(ctx, code, 6) });
     }
 };
