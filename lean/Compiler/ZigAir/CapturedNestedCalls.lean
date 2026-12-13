@@ -35,11 +35,11 @@ def decode : Nat → List Raw → Raw → Option Program
           else do
             let nested ← decode fuel closure record
             pure (nested.target, nested.parameters, nested.returnType)
-        let arguments ← callArguments inst (← (← record.get "signature").listAt "parameters")
+        let arguments ← callArguments input.table inst (← (← record.get "signature").listAt "parameters")
         require (arguments.length == parameters.length && (← typeOf 17 (← inst.get "type")) == returnType)
         pure (.call target arguments)
       else pure (.memory (← primitive input.mapping inst input.table))
-    let code ← bodyWith MemoryPartialCall.Prim.memory operation true input.table input.guards 1024 input.root
+    let code ← bodyWith input.mapping MemoryPartialCall.Prim.memory operation true input.table input.guards 1024 input.root
     pure ⟨input.parameters, input.returnType, code⟩
 
 theorem interpretation_eq (raw : Raw) (closure : List Raw) (program other : Program)

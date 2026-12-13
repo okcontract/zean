@@ -36,6 +36,10 @@ test "native byte moves allow overlap in either direction" {
 }
 const fixtures = @import("fixtures.zig");
 
+test "overflow pairs retain both projections and validate operands and layout" {
+    try @import("overflow.zig").controls();
+}
+
 test "versioned admission vocabulary is closed and records its evidence boundary" {
     try @import("admission.zig").controls();
 }
@@ -516,7 +520,7 @@ test "capture orchestration binds toolchain and source bytes, compares objects, 
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "toolchain.json", .data = try ctx.json(toolchain) });
     const report_path = try std.fs.path.join(ctx.allocator, &.{ path, "toolchain.json" });
     const source_path = try std.fs.path.join(ctx.allocator, &.{ path, "fixture.zig" });
-    for ([_][]const u8{ "success", "object-mismatch", "source-change" }) |behavior| {
+    for ([_][]const u8{ "success", "object-mismatch", "source-change", "empty-air", "missing-root" }) |behavior| {
         var environment = std.process.Environ.Map.init(ctx.allocator);
         try environment.put("ZEAN_FIXTURE_MODE", behavior);
         const output = try std.fs.path.join(ctx.allocator, &.{ path, behavior });
@@ -524,7 +528,7 @@ test "capture orchestration binds toolchain and source bytes, compares objects, 
             .toolchain = report_path,
             .source = source_path,
             .output = output,
-            .roots = &.{"fixture.add"},
+            .roots = if (std.mem.eql(u8, behavior, "missing-root")) &.{ "fixture.add", "fixture.typo" } else &.{"fixture.add"},
             .environment = &environment,
             .target = .{ .triple = "aarch64-macos.15.0...15.0", .cpu = "apple_m1" },
         });
@@ -534,6 +538,16 @@ test "capture orchestration binds toolchain and source bytes, compares objects, 
         } else try std.testing.expectError(error.InvalidInput, result);
         const saved = try ctx.parse(try ctx.read(std.testing.io, try std.fs.path.join(ctx.allocator, &.{ output, "report.json" }), 1024 * 1024));
         try std.testing.expect(z.common.tag(saved, "status", if (std.mem.eql(u8, behavior, "success")) "captured" else "failed"));
+        if (std.mem.eql(u8, behavior, "empty-air") or std.mem.eql(u8, behavior, "missing-root")) {
+            const expected = if (std.mem.eql(u8, behavior, "empty-air"))
+                "missing requested AIR root 'fixture.add' (captured functions: none)"
+            else
+                "missing requested AIR root 'fixture.typo' (captured functions: 'fixture.add')";
+            try std.testing.expect(std.mem.startsWith(u8, ctx.diagnostic, expected));
+            try std.testing.expect(z.common.tag(saved, "error", ctx.diagnostic));
+            try std.testing.expect(z.common.flag(saved, "captureComplete", false));
+            continue;
+        }
         const receipt = try ctx.parse(try ctx.read(std.testing.io, try std.fs.path.join(ctx.allocator, &.{ output, "ordinary.process.json" }), 65536));
         try std.testing.expect(z.common.tag(receipt, "status", "completed") and try ctx.integer(try ctx.field(receipt, "exitCode")) == 0);
         for ([_][]const u8{ "ordinary.process.json", "capture.process.json" }) |name| {
@@ -668,4 +682,88 @@ test "interruption reaps the entire child group and retains actual terminal stat
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "marker", .{}));
     const receipt = try ctx.parse(try ctx.read(std.testing.io, try std.fs.path.join(ctx.allocator, &.{ path, "interrupt.process.json" }), 65536));
     try std.testing.expect(z.common.tag(receipt, "status", "failed") and z.common.tag(receipt, "error", "Interrupted") and try ctx.integer(try ctx.field(receipt, "exitCode")) < 0);
+}
+
+test "memory sites keep independent source obligations and lexical owners" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: z.common.Context = .{ .allocator = arena.allocator() };
+    const sites = try z.memory_report.discover(&ctx,
+        \\fn copy(dst: []u8, src: []const u8, n: usize) void {
+        \\    // @memcpy here is a comment
+        \\    @memcpy(dst[0..n], src[0..n]);
+        \\}
+        \\fn view(s: []u8) []u8 { return s; }
+        \\fn install(dst: []u8, src: []const u8) void { copy(dst, src, src.len); }
+    , &.{}, &.{"copy"}, &.{});
+    try std.testing.expectEqual(@as(usize, 6), sites.len);
+    try std.testing.expectEqualStrings("@memcpy", sites[0].operation);
+    try std.testing.expectEqual(@as(usize, 3), sites[0].line);
+    try std.testing.expectEqualStrings("disjoint", sites[0].obligations[2].kind);
+    try std.testing.expectEqual(.open, sites[0].obligations[2].state);
+    try std.testing.expectEqualStrings("view", sites[3].function);
+    try std.testing.expectEqualStrings("return", sites[3].operation);
+    try std.testing.expectEqualStrings("install", sites[4].function);
+    try std.testing.expectEqualStrings("copy", sites[4].operation);
+    try std.testing.expectEqual(sites[0].obligations.len, sites[4].obligations.len);
+    for (sites[0].obligations, sites[4].obligations) |primitive, caller| {
+        try std.testing.expectEqualStrings(primitive.kind, caller.kind);
+        try std.testing.expectEqual(.open, caller.state);
+    }
+}
+
+test "casts, memory accesses and unexamined calls each retain a source site" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: z.common.Context = .{ .allocator = arena.allocator() };
+    const sites = try z.memory_report.discover(&ctx, "fn read(p: *Reader, i: usize) void { const d: *Decoder = @alignCast(@fieldParentPtr(\"reader\", p)); d.items[i].* = callback(p); }", &.{}, &.{}, &.{});
+    const expected = [_][]const u8{ "@alignCast", "@fieldParentPtr", "index", "deref", "write", "callback" };
+    for (expected) |name| {
+        for (sites) |site| {
+            if (!std.mem.eql(u8, name, site.operation)) continue;
+            if (std.mem.eql(u8, name, "callback")) try std.testing.expectEqual(.unexamined, site.obligations[0].state);
+            break;
+        } else return error.MissingMemorySite;
+    }
+}
+
+test "withholding disjointness leaves exactly that memcpy premise open" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: z.common.Context = .{ .allocator = arena.allocator() };
+    const source = "fn copy(d: []u8, s: []const u8, n: usize) void { @memcpy(d[0..n], s[0..n]); }";
+    const path = "copy.zig";
+    try tmp.dir.writeFile(io, .{ .sub_path = path, .data = source });
+    try tmp.dir.writeFile(io, .{ .sub_path = "zean.json", .data = "{}" });
+    const directory = try tmp.dir.realPathFileAlloc(io, ".", ctx.allocator);
+    var reviews: std.ArrayList(z.memory_report.Review) = .empty;
+    const sha = z.common.digest(source);
+    for ([_][]const u8{ "source-bounds", "destination-bounds", "initialized", "live-ranges", "contents", "frame", "disjoint" }) |kind| {
+        try reviews.append(ctx.allocator, .{ .function = "copy", .operation = "@memcpy", .declarationSha256 = &sha, .obligation = kind, .detail = "fixture premise", .external = true });
+    }
+    for ([_]usize{ 7, 6 }) |supplied| {
+        const intent = try ctx.json(.{ .schema = "zean.memory-intent.v1", .sources = .{.{ .path = path, .reviews = reviews.items[0..supplied] }} });
+        try tmp.dir.writeFile(io, .{ .sub_path = "intent.json", .data = intent });
+        const report = try z.memory_report.run(&ctx, io, directory, "intent.json", &.{}, &.{});
+        const file = try ctx.field(try ctx.field(report, "files"), path);
+        const copy = (try ctx.array(try ctx.field(file, "sites")))[0];
+        try std.testing.expect(z.common.tag(copy, "operation", "@memcpy"));
+        try std.testing.expectEqual(@as(u64, 1), try ctx.nat(try ctx.field(copy, "line"), 10));
+        for (try ctx.array(try ctx.field(copy, "obligations"))) |item| {
+            const missing = supplied == 6 and z.common.tag(item, "kind", "disjoint");
+            try std.testing.expect(z.common.tag(item, "state", if (missing) "open" else "external"));
+        }
+    }
+    // A changed declaration, even at the identical location, loses its reviewed premises.
+    try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "fn copy(d: []u8, s: []const u8, n: usize) void { @memcpy(d[1..n], s[0..n]); }" });
+    const changed = try z.memory_report.run(&ctx, io, directory, "intent.json", &.{}, &.{});
+    const file = try ctx.field(try ctx.field(changed, "files"), path);
+    try std.testing.expectEqual(@as(usize, 6), (try ctx.array(try ctx.field(file, "stale"))).len);
+    const copy = (try ctx.array(try ctx.field(file, "sites")))[0];
+    for (try ctx.array(try ctx.field(copy, "obligations"))) |item| {
+        try std.testing.expect(z.common.tag(item, "state", if (z.common.tag(item, "kind", "disjoint")) "open" else "stale"));
+    }
 }

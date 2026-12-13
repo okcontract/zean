@@ -30,6 +30,11 @@ and `--module NAME=relative/path.zig` for a self-contained named module.
 the working directory. Capture accepts `--mode Debug`, `ReleaseSafe`, and
 `ReleaseFast`. Translation currently admits ReleaseFast AIR.
 
+If capture reports a missing root, compare the qualified name with the
+captured functions listed in the error. Zig can skip an unreferenced
+`pub fn`. An exported driver that calls the function makes it reachable.
+Keep the original function as the requested root.
+
 Translation publishes `Generated.lean` and `manifest.json` together after
 every selected root passes. Read the executable functions at the top of
 `Generated.lean`. Each binding occupies one line, and indentation shows
@@ -40,6 +45,14 @@ namespace is `Zean.Generated`.
 With `zig build run` from the Zean checkout, `--certify` checks the emitted
 theorem before publication. Standalone project generation emits certificates
 for the caller to check with Lake. [Admission](admission.md)
+
+The `memory`, `loops` and call profiles accept flat by-value structs with
+stored integer, boolean or pointer fields. Supply the model arguments in
+declaration order. For example, `extern struct { p: [*]const u8, n: usize }`
+contributes two arguments, the pointer and then the length. Both decoders
+check the layout and use captured field offsets for stack spills. Forwarding
+the argument to a matching parameter is supported. Whole-struct loads,
+returns and nested by-value records still require the `aggregate` profile.
 
 ## Inspect and replay
 

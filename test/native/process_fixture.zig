@@ -53,6 +53,7 @@ pub fn main(init: std.process.Init) !void {
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = output orelse return error.MissingOutput, .data = if (directory == null and std.mem.eql(u8, behavior, "object-mismatch")) "ordinary-differs" else "same-object" });
     const filename = source orelse return error.MissingSource;
     if (directory) |air_dir| {
+        if (std.mem.eql(u8, behavior, "empty-air")) return;
         const bytes = try std.Io.Dir.cwd().readFileAlloc(io, filename, allocator, .limited(1024 * 1024));
         var hash: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(bytes, &hash, .{});

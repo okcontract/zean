@@ -197,9 +197,34 @@ pub fn inspectRecords(ctx: *c.Context, io: std.Io, directory: []const u8, roots:
         const summary = try ctx.parse(try ctx.json(.{ .file = entry.name, .sha256 = &c.digest(raw), .requested = requested, .instructionCount = counts.instructionCount, .sourceOperationTags = tags, .sourceValiditySliceCount = counts.sourceValiditySliceCount, .unsupportedPayloadCount = counts.unsupportedPayloadCount }));
         try result.object.put(ctx.allocator, try ctx.allocator.dupe(u8, name), summary);
     }
-    for (roots) |name| try ctx.require(result.object.contains(name), "missing requested AIR root");
+    var missing: std.ArrayList([]const u8) = .empty;
+    for (roots) |name| if (!result.object.contains(name)) {
+        try missing.append(ctx.allocator, name);
+    };
+    if (missing.items.len != 0) {
+        const captured = try ctx.allocator.dupe([]const u8, result.object.keys());
+        std.mem.sort([]const u8, captured, {}, struct {
+            fn less(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.less);
+        return ctx.fail("missing requested AIR root{s} {s} (captured functions: {s}). Check the qualified name. If Zig did not analyze the function, call it from an exported driver.", .{
+            if (missing.items.len == 1) "" else "s", try diagnosticNames(ctx, missing.items), try diagnosticNames(ctx, captured),
+        });
+    }
     return result;
 }
+
+fn diagnosticNames(ctx: *c.Context, names: []const []const u8) ![]const u8 {
+    if (names.len == 0) return "none";
+    var parts: std.ArrayList([]const u8) = .empty;
+    for (names[0..@min(names.len, 8)]) |name| {
+        try parts.append(ctx.allocator, try ctx.fmt("'{f}{s}'", .{ std.zig.fmtString(name[0..@min(name.len, 256)]), if (name.len > 256) "..." else "" }));
+    }
+    if (names.len > 8) try parts.append(ctx.allocator, try ctx.fmt("and {d} more", .{names.len - 8}));
+    return std.mem.join(ctx.allocator, ", ", parts.items);
+}
+
 pub fn uniqueRoots(ctx: *c.Context, roots: []const []const u8) !void {
     try ctx.require(roots.len > 0, "expected nonempty requested roots");
     for (roots, 0..) |name, index| try ctx.require(name.len > 0 and !c.oneOf(name, roots[0..index]), "empty or duplicate requested root");

@@ -63,6 +63,24 @@ fn admittedErrorPayload(payload: Type, zcu: *Zcu) bool {
     return bits > 0 and bits <= 64;
 }
 
+// A runtime pair has no source declaration. Keep it distinct from named
+// structs, and only inspect layouts of the supported integer pair shape.
+fn overflowPayload(ty: Type, zcu: *Zcu) ?Type {
+    const ip = &zcu.intern_pool;
+    const tuple = switch (ip.indexToKey(ty.toIntern())) {
+        .tuple_type => |tuple| tuple,
+        else => return null,
+    };
+    if (tuple.types.len != 2 or tuple.types.get(ip)[1] != .u1_type) return null;
+    for (tuple.values.get(ip)) |value| if (value != .none) return null;
+    const first = Type.fromInterned(tuple.types.get(ip)[0]);
+    if (first.zigTypeTag(zcu) != .int) return null;
+    return switch (first.intInfo(zcu).bits) {
+        8, 16, 32, 64 => first,
+        else => null,
+    };
+}
+
 fn layoutKnown(ty: Type, zcu: *Zcu, depth: u8, remaining: *usize) bool {
     if (depth >= 16 or remaining.* == 0) return false;
     remaining.* -= 1;
@@ -75,6 +93,7 @@ fn layoutKnown(ty: Type, zcu: *Zcu, depth: u8, remaining: *usize) bool {
         },
         .array => layoutKnown(ty.childType(zcu), zcu, depth + 1, remaining),
         .@"struct" => known: {
+            if (overflowPayload(ty, zcu) != null) break :known true;
             const loaded = resolvedStruct(ty, zcu) orelse break :known false;
             if (loaded.field_types.len > 64) break :known false;
             for (loaded.field_types.get(&zcu.intern_pool)) |field_ty| {
@@ -222,6 +241,18 @@ fn writeTypeDepth(w: *Writer, ty: Type, zcu: *Zcu, depth: u8, remaining: *usize)
             try w.writeByte('}');
         },
         .@"struct" => {
+            if (overflowPayload(ty, zcu)) |payload| {
+                try w.writeAll("{\"kind\":\"overflowPair\",\"layout\":");
+                try writeLayout(w, ty, zcu);
+                try w.writeAll(",\"fields\":[");
+                for ([_]Type{ payload, .fromInterned(.u1_type) }, 0..) |field, i| {
+                    if (i != 0) try w.writeByte(',');
+                    try w.print("{{\"index\":{d},\"offset\":{d},\"type\":", .{ i, ty.structFieldOffset(i, zcu) });
+                    try writeTypeDepth(w, field, zcu, depth + 1, remaining);
+                    try w.writeByte('}');
+                }
+                return w.writeAll("]}");
+            }
             const loaded = resolvedStruct(ty, zcu) orelse
                 return json(w, .{ .kind = "unsupported", .reason = "unresolved-or-packed-struct" });
             const ip = &zcu.intern_pool;
@@ -583,6 +614,28 @@ fn collectBodyEntries(air: *const Air, gpa: std.mem.Allocator) !std.bit_set.Dyna
     return visited;
 }
 
+// The panic fault does not inspect message bytes. Mark only a defined,
+// compile-time byte slice and a null trace address. Runtime arguments,
+// alternate handlers and coerced functions keep the normal call encoding.
+fn constantPanic(callee: Air.Inst.Ref, args: []const Air.Inst.Ref, zcu: *Zcu) bool {
+    if (args.len != 2 or callee == .none or args[0] == .none or args[1] == .none) return false;
+    const ip = &zcu.intern_pool;
+    const func = switch (ip.indexToKey(callee.toInterned() orelse return false)) {
+        .func => |func| func,
+        else => return false,
+    };
+    if (func.ty != func.uncoerced_ty or func.generic_owner != .none or
+        !std.mem.eql(u8, ip.getNav(func.owner_nav).fqn.toSlice(ip), "debug.defaultPanic")) return false;
+    const msg = Value.fromInterned(args[0].toInterned() orelse return false);
+    const addr = Value.fromInterned(args[1].toInterned() orelse return false);
+    const slice = msg.typeOf(zcu);
+    const optional = addr.typeOf(zcu);
+    return !msg.isUndef(zcu) and slice.isSlice(zcu) and slice.isConstPtr(zcu) and
+        slice.childType(zcu).toIntern() == .u8_type and ip.indexToKey(msg.toIntern()) == .slice and
+        !addr.isUndef(zcu) and optional.zigTypeTag(zcu) == .optional and
+        optional.optionalChild(zcu).toIntern() == .usize_type and addr.isNull(zcu);
+}
+
 fn writeInstruction(w: *Writer, air: *const Air, index: Air.Inst.Index, visited: bool, zcu: *Zcu) Writer.Error!void {
     const inst = air.instructions.get(@backingInt(index));
     try w.print("{{\"index\":{d},\"tag\":", .{@backingInt(index)});
@@ -615,7 +668,11 @@ fn writeInstruction(w: *Writer, air: *const Air, index: Air.Inst.Index, visited:
             try w.writeAll(",\"callee\":");
             try writeRef(w, call.callee, zcu);
             try w.writeAll(",\"arguments\":[");
-            for (call.args, 0..) |arg, i| {
+            if (inst.tag == .call and constantPanic(call.callee, call.args, zcu)) {
+                try json(w, .{ .kind = "constantPanicMessage" });
+                try w.writeByte(',');
+                try json(w, .{ .kind = "nullTraceAddress" });
+            } else for (call.args, 0..) |arg, i| {
                 if (i != 0) try w.writeByte(',');
                 try writeRef(w, arg, zcu);
             }
@@ -703,7 +760,7 @@ fn writeInstruction(w: *Writer, air: *const Air, index: Air.Inst.Index, visited:
             };
             try w.print(",\"fieldIndex\":{d}", .{field});
         },
-        .ptr_add, .ptr_sub, .ptr_elem_ptr, .slice_elem_ptr, .slice => {
+        .add_with_overflow, .sub_with_overflow, .mul_with_overflow, .shl_with_overflow, .ptr_add, .ptr_sub, .ptr_elem_ptr, .slice_elem_ptr, .slice => {
             const bin = air.extraData(Air.Bin, inst.data.ty_pl.payload).data;
             try w.writeAll(",\"lhs\":");
             try writeRef(w, bin.lhs, zcu);

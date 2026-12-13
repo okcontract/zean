@@ -26,6 +26,23 @@ const read_field = f.derive(&shared.air_memory_program_2_input_13, &.{
     })),
 });
 
+const stack_pair = f.derive(&pointer, &.{f.set("/flags/isConst", f.b(false))});
+const by_value = f.derive(&read_field, &.{
+    f.set("/signature/parameters", f.arr(&.{ f.ref(&shared.struct_38), word })),
+    f.set("/instructions/0/type", f.ref(&shared.struct_38)),
+    f.set("/instructions/1/index", f.n("4")),
+    f.set("/instructions/1/type/flags/isConst", f.b(false)),
+    f.set("/instructions/1/operand/index", f.n("2")),
+    f.set("/instructions/2/index", f.n("5")),
+    f.set("/instructions/2/operand/index", f.n("4")),
+    f.set("/instructions/3/index", f.n("6")),
+    f.set("/instructions/3/operand/index", f.n("5")),
+    f.add("/instructions/1", f.obj(&.{ .{ "index", f.n("1") }, .{ "tag", f.s("arg") }, .{ "payloadVisited", f.b(true) }, .{ "type", word }, .{ "zirParameterIndex", f.n("1") } })),
+    f.add("/instructions/2", f.obj(&.{ .{ "index", f.n("2") }, .{ "tag", f.s("alloc") }, .{ "payloadVisited", f.b(true) }, .{ "type", stack_pair }, .{ "allocationKind", f.s("stack") } })),
+    f.add("/instructions/3", f.obj(&.{ .{ "index", f.n("3") }, .{ "tag", f.s("store") }, .{ "payloadVisited", f.b(true) }, .{ "type", f.obj(&.{.{ "kind", f.s("void") }}) }, .{ "lhs", f.derive(&argument, &.{f.set("/index", f.n("2"))}) }, .{ "rhs", argument } })),
+    f.set("/body", f.arr(&.{ f.n("0"), f.n("1"), f.n("2"), f.n("3"), f.n("4"), f.n("5"), f.n("6") })),
+});
+
 const opaque_enum = f.obj(&.{
     .{ "kind", f.s("enum") },
     .{ "identity", f.obj(&.{
@@ -156,6 +173,20 @@ pub fn controls() !void {
         f.set("/instructions/0/type", f.ref(&shared.struct_38)),
     });
     try std.testing.expectError(error.InvalidInput, z.air.decode(&ctx, try f.load(ctx.allocator, record_value), .memory));
+    for ([_]z.air.Profile{ .memory, .loops, .calls }) |profile| {
+        const split = try z.air.decode(&ctx, try f.load(ctx.allocator, by_value), profile);
+        try std.testing.expect(std.mem.indexOf(u8, split, "(.argument 2)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, split, "(.fieldPointer (.local 2) 8)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, split, "(.store (.local 1048960) (.local 1048576))") != null);
+        try std.testing.expect(std.mem.indexOf(u8, split, "(.store (.local 1048962) (.local 1048578))") != null);
+    }
+    for ([_]f.Value{
+        f.derive(&by_value, &.{f.set("/instructions/2/type/child/identity/name", f.s("fixture.Other"))}),
+        f.derive(&by_value, &.{f.set("/instructions/2/type/child/containerLayout", f.s("extern"))}),
+        f.derive(&by_value, &.{f.set("/instructions/0/type/fields/1/offset", f.n("8"))}),
+        f.derive(&by_value, &.{f.set("/instructions/3/rhs/index", f.n("1"))}),
+        f.derive(&by_value, &.{f.set("/instructions/2/type/flags/isConst", f.b(true))}),
+    }) |invalid| try std.testing.expectError(error.InvalidInput, z.air.decode(&ctx, try f.load(ctx.allocator, invalid), .calls));
     const enum_decoded = try z.air.decode(&ctx, try f.load(ctx.allocator, enum_owner), .memory);
     try std.testing.expect(std.mem.indexOf(u8, enum_decoded, "(.record \"enum:fixture.Mode\" ⟨1, 1⟩)") != null);
     for (invalid_enums) |invalid| {

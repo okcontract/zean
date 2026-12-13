@@ -95,7 +95,7 @@ pub const Ty = union(enum) {
     array: struct { len: u64, child: *const Ty },
     aligned: struct { alignment: u64, child: *const Ty },
     enumeration: Enumeration,
-    structure: struct { name: []const u8, source: []const u8, sha: []const u8, size: u64, alignment: u64, fields: []const Field },
+    structure: struct { name: []const u8, source: []const u8, sha: []const u8, container: []const u8, size: u64, alignment: u64, fields: []const Field },
 
     pub const Enumeration = struct {
         declaration: Value,
@@ -180,6 +180,7 @@ pub const Ty = union(enum) {
             .enumeration => |v| c.equal(v.declaration, b.enumeration.declaration),
             .structure => |v| blk: {
                 const w = b.structure;
+                if (!std.mem.eql(u8, v.container, w.container)) break :blk false;
                 if (!std.mem.eql(u8, v.name, w.name) or !std.mem.eql(u8, v.source, w.source) or !std.mem.eql(u8, v.sha, w.sha) or v.size != w.size or v.alignment != w.alignment or v.fields.len != w.fields.len) break :blk false;
                 for (v.fields, w.fields) |x, y| if (!x.same(y)) break :blk false;
                 break :blk true;
@@ -209,7 +210,12 @@ pub const Ty = union(enum) {
             .unit => .{ 0, 1 },
             .boolean => .{ 1, 1 },
             .optional_byte => .{ 2, 1 },
-            .int => |v| if (c.oneOf(try ctx.fmt("{d}", .{v.bits}), &.{ "8", "16", "32", "64" })) .{ v.bits / 8, v.bits / 8 } else if (!v.signed and v.bits == 256) .{ 32, 16 } else ctx.fail("unsupported memory layout", .{}),
+            .int => |v| switch (v.bits) {
+                8, 16, 32, 64 => .{ v.bits / 8, v.bits / 8 },
+                1 => if (!v.signed) .{ 1, 1 } else ctx.fail("unsupported memory layout", .{}),
+                256 => if (!v.signed) .{ 32, 16 } else ctx.fail("unsupported memory layout", .{}),
+                else => ctx.fail("unsupported memory layout", .{}),
+            },
             .pointer => .{ target.pointer_bytes, target.pointer_alignment },
             .slice => .{ 2 * target.pointer_bytes, target.pointer_alignment },
             .aligned => |v| v.child.layout(ctx),
@@ -434,6 +440,44 @@ fn checkEnumText(ctx: *Context, value: []const u8) Error!void {
     for (value) |byte| try ctx.require(!std.ascii.isControl(byte), "unsupported enum declaration control character");
 }
 
+/// Only parameters are split into fields. Result types, arbitrary struct
+/// registers and whole-object loads keep the ordinary admission rules.
+pub fn parameterType(ctx: *Context, value: Value, profile: Profile) Error!*const Ty {
+    if (!c.tag(value, "kind", "struct") or profile == .aggregate) return parse(ctx, value, profile, 0);
+    try ctx.require(profile == .memory or profile == .loops or profile.hasCalls(), "by-value struct parameters require memory, loops, calls or aggregate");
+    const ty = try parse(ctx, value, profile, 1);
+    for (ty.structure.fields) |field| {
+        try ctx.require(field.ty == .stored, "by-value structs require stored fields");
+        const child = field.ty.stored;
+        try ctx.require(child.* == .int or child.* == .boolean or child.* == .pointer, "by-value structs require flat integer, boolean or pointer fields");
+    }
+    return ty;
+}
+
+pub fn overflowPair(ctx: *Context, value: Value) Error!*const Ty {
+    try ctx.fields(value, "kind layout fields");
+    const fields = try ctx.array(try ctx.field(value, "fields"));
+    try ctx.require(c.tag(value, "kind", "overflowPair") and fields.len == 2, "expected a runtime overflow pair");
+    const result = try ctx.allocator.alloc(Ty.Field, 2);
+    var bytes: u64 = 0;
+    for (fields, 0..) |field, i| {
+        try ctx.fields(field, "index offset type");
+        const ty = try parse(ctx, try ctx.field(field, "type"), .scalar, 0);
+        try ctx.require(try ctx.nat(try ctx.field(field, "index"), 1) == i and try ctx.nat(try ctx.field(field, "offset"), 8) == bytes, "invalid overflow pair field");
+        result[i] = .{ .name = if (i == 0) "0" else "1", .offset = bytes, .ty = .{ .stored = ty } };
+        if (i == 0) {
+            try ctx.require(ty.* == .int and switch (ty.int.bits) {
+                8, 16, 32, 64 => true,
+                else => false,
+            }, "unsupported overflow integer width");
+            bytes = ty.int.bits / 8;
+        } else try ctx.require(ty.isInt(false, 1), "overflow flag must be u1");
+    }
+    try checkLayout(ctx, try ctx.field(value, "layout"), .{ 2 * bytes, bytes });
+    // Named structs cannot have an empty identity. Tuples are structural.
+    return ctx.make(Ty, .{ .structure = .{ .name = "", .source = "", .sha = "", .container = "tuple", .size = 2 * bytes, .alignment = bytes, .fields = result } });
+}
+
 pub fn parse(ctx: *Context, value: Value, profile: Profile, depth: usize) Error!*const Ty {
     if (depth > 16 or value != .object) return ctx.fail("type depth or shape", .{});
     if (c.tag(value, "kind", "int")) {
@@ -443,6 +487,7 @@ pub fn parse(ctx: *Context, value: Value, profile: Profile, depth: usize) Error!
         return ctx.make(Ty, .{ .int = .{ .signed = std.mem.eql(u8, signedness, "signed"), .bits = @intCast(try ctx.nat(try ctx.field(value, "bits"), 512)) } });
     }
     if (profile == .memory or profile == .loops or profile.hasCalls()) {
+        if (depth > 0 and c.tag(value, "kind", "overflowPair")) return overflowPair(ctx, value);
         if (c.tag(value, "kind", "optionalScalar")) {
             try ctx.fields(value, "kind child layout");
             const child = try parse(ctx, try ctx.field(value, "child"), profile, depth + 1);
@@ -528,7 +573,7 @@ pub fn parse(ctx: *Context, value: Value, profile: Profile, depth: usize) Error!
             has_storage = true;
         }
         try ctx.require(has_storage, "aggregate has no stored field");
-        return ctx.make(Ty, .{ .structure = .{ .name = name, .source = source, .sha = sha, .size = size, .alignment = alignment, .fields = result } });
+        return ctx.make(Ty, .{ .structure = .{ .name = name, .source = source, .sha = sha, .container = try ctx.str(try ctx.field(value, "containerLayout")), .size = size, .alignment = alignment, .fields = result } });
     }
     const kind = try ctx.str(try ctx.field(value, "kind"));
     if (std.mem.eql(u8, kind, "unsupported")) {

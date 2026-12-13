@@ -217,6 +217,16 @@ def typeOf : Nat → Raw → Option Ty
       pure ty
     | "enum" => opaqueEnum raw
     | "finiteEnum" => finiteEnum raw
+    | "overflowPair" =>
+      let [value, flag] ← raw.listAt "fields" | none
+      let .scalar (int@(.int _ bits)) ← typeOf fuel (← value.get "type") | none
+      let bytes := bits / 8
+      require ([8, 16, 32, 64].contains bits && (← typeOf fuel (← flag.get "type")) == .scalar (.int false 1) &&
+        value.natAt "index" == some 0 && flag.natAt "index" == some 1 &&
+        value.natAt "offset" == some 0 && flag.natAt "offset" == some bytes)
+      let ty := Ty.aggregate "" ⟨2 * bytes, bytes⟩ [(0, .scalar int), (bytes, .scalar (.int false 1))]
+      layoutMatches (← raw.get "layout") ty
+      pure ty
     | "struct" =>
       require (["auto", "extern"].contains (← raw.textAt "containerLayout"))
       let identity ← raw.get "identity"
@@ -337,17 +347,35 @@ private def singletonValue : Nat → Raw → Raw → Option Unit
         singletonValue fuel (← field.get "type") member
     | _ => none
 
+-- Disjoint from all captured, guard and switch registers for up to 1024
+-- instructions. A split store uses two temporaries per declared field.
+private def fieldRegister (id ordinal : Nat) := 2^20 + id * 128 + ordinal * 2
+
+/-- Keep declaration order for the calling convention. Storage order may
+differ, so each field retains its checked ABI offset. -/
+private def splitFields (raw : Raw) : Option (List (Nat × Ty)) := do
+  let .aggregate .. ← typeOf 17 raw | none
+  (← raw.listAt "fields").mapM fun field => do
+    let ty ← typeOf 17 (← field.get "type")
+    require (match ty with | .scalar (.int ..) | .scalar .bool | .pointer .. => true | _ => false)
+    pure (← field.natAt "offset", ty)
+
 /-- A removed argument must still be a defined inhabitant of the exact
 singleton declaration. Remaining references keep their original order. -/
-def callArguments (inst : Raw) (parameters : List Raw) : Option (List Ref) := do
+def callArguments (table : List Raw) (inst : Raw) (parameters : List Raw) : Option (List Ref) := do
   let raw ← inst.listAt "arguments"
   require (raw.length == parameters.length)
   let decoded ← (parameters.zip raw).mapM fun (parameter, value) => do
     if (zeroStorage 17 parameter).isSome then
       singletonValue 17 parameter value
-      pure none
-    else pure (some (← reference value))
-  pure (decoded.filterMap id)
+      pure []
+    else if parameter.textAt "kind" == some "struct" then
+      let .local id ← reference value | none
+      let source ← table[id]?
+      require (source.textAt "tag" == some "arg" && (← source.get "type").equal 128 parameter)
+      pure ((← splitFields parameter).zipIdx.map fun (_, i) => Ref.local (fieldRegister id i))
+    else pure [← reference value]
+  pure decoded.flatten
 
 private def scalarRef (raw : Raw) : Option Scalar.Ref := do
   match ← reference raw with
@@ -722,10 +750,73 @@ private def localDestinations (code : Control.Code Ty P Ref loops) (blocks repea
   | .repeat _ target => repeats.contains target
   | .ret _ => true
 
+private def overflowOp : String → Option Scalar.OverflowOp
+  | "add_with_overflow" => some .add
+  | "sub_with_overflow" => some .sub
+  | "mul_with_overflow" => some .mul
+  | "shl_with_overflow" => some .shl
+  | _ => none
+
+private def bindOverflow (lift : Prim → P) (table : List Raw) (id : Nat) (inst : Raw)
+    (next : Control.Code Ty P Ref loops) : Option (Control.Code Ty P Ref loops) := do
+  let op ← overflowOp (← inst.textAt "tag")
+  let raw ← inst.get "type"
+  require (raw.textAt "kind" == some "overflowPair")
+  let [(_, ty@(.scalar (.int _ bits))), (_, flag)] ← splitFields raw | none
+  let lhs ← inst.get "lhs"
+  let rhs ← inst.get "rhs"
+  let expected := if op = .shl then Ty.scalar (.int false (Scalar.shiftCountWidth bits)) else ty
+  require ((← referenceType table lhs) == ty && (← referenceType table rhs) == expected)
+  let left ← scalarRef lhs
+  let right ← scalarRef rhs
+  pure (.bind (fieldRegister id 0) ty (lift (.scalar (.withOverflow op false left right)))
+    (.bind (fieldRegister id 1) flag (lift (.scalar (.withOverflow op true left right))) next))
+
+private def spillFields (lift : Prim → P) (table : List Raw) (id : Nat) (inst raw : Raw)
+    (next : Control.Code Ty P Ref loops) : Option (Control.Code Ty P Ref loops) := do
+  let .local source ← reference (← inst.get "rhs") | none
+  let .local dest ← reference (← inst.get "lhs") | none
+  let allocation ← table[dest]?
+  let ptr ← allocation.get "type"
+  let .pointer true false _ ← typeOf 17 ptr | none
+  let tag ← (← table[source]?).textAt "tag"
+  require ((if raw.textAt "kind" == some "overflowPair" then (overflowOp tag).isSome else tag == "arg") &&
+    allocation.textAt "tag" == some "alloc" &&
+    (← ptr.get "child").equal 128 raw && (← typeOf 17 (← inst.get "type")) == .scalar .unit)
+  let fields ← splitFields raw
+  pure (fields.zipIdx.foldr (fun ((offset, ty), i) rest =>
+    let address := fieldRegister id i
+    let storeId := if i + 1 == fields.length then id else address + 1
+    .bind address (.pointer true false ty) (lift (.fieldPointer (.local dest) offset))
+      (.bind storeId (.scalar .unit) (lift (.store (.local address) (.local (fieldRegister source i)))) rest)) next)
+
+/-- A static call to the pinned default panic handler followed immediately
+by unreach. The fault observes no handler I/O or trace contents. -/
+private def panicTerminal (table tail : List Raw) (inst : Raw) : Option Unit := do
+  let .object fields := inst | none
+  let callee ← inst.get "callee"
+  let identity ← callee.get "identity"
+  let .object calleeFields := callee | none
+  let .object identityFields := identity | none
+  require (fields.length == 6 && calleeFields.length == 2 && identityFields.length == 3 &&
+    callee.textAt "kind" == some "function" && identity.textAt "name" == some "debug.defaultPanic" &&
+    identity.textAt "sourceFile" == some "debug.zig" && identity.textAt "sourceSha256" ==
+      some "98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59")
+  let noreturnType := Raw.object [("kind", .string "noreturn")]
+  let [message, trace] ← inst.listAt "arguments" | none
+  require ((← inst.get "type").equal 2 noreturnType &&
+    message.equal 2 (.object [("kind", .string "constantPanicMessage")]) &&
+    trace.equal 2 (.object [("kind", .string "nullTraceAddress")]))
+  let [raw] := tail | none
+  let id ← raw.natural
+  let stop@(.object stopFields) ← table[id]? | none
+  require (stopFields.length == 4 && stop.natAt "index" == some id && stop.textAt "tag" == some "unreach" &&
+    stop.boolAt "payloadVisited" == some true && (← stop.get "type").equal 2 noreturnType)
+
 /-- Fuel bounds parsing, not program execution. Each recursive call consumes a
 unit, including sequential operations and nested control. No instruction is
 removed based on the liveness of its result. -/
-def bodyWith (lift : Prim → P) (operation : Raw → Option P) (loops : Bool)
+def bodyWith (mapping : List Nat) (lift : Prim → P) (operation : Raw → Option P) (loops : Bool)
     (table guards : List Raw) : Nat → List Raw → Option (Control.Code Ty P Ref loops)
   | 0, _ => none
   | _ + 1, [] => none
@@ -736,6 +827,31 @@ def bodyWith (lift : Prim → P) (operation : Raw → Option P) (loops : Bool)
     require (inst.get "unsupportedPayload" |>.isNone)
     let tag ← inst.textAt "tag"
     let code ← match tag with
+      | "call" => do
+        if (← inst.get "type").textAt "kind" == some "noreturn" then
+          panicTerminal table tail inst
+          pure (.bind id (.scalar .unit) (lift (.scalar .panic)) (.ret (.constant (.scalar .unit))))
+        else pure (.bind id (← typeOf 17 (← inst.get "type")) (← operation inst)
+          (← bodyWith mapping lift operation loops table guards fuel tail))
+      | "arg" => do
+        let raw ← inst.get "type"
+        let next ← bodyWith mapping lift operation loops table guards fuel tail
+        if raw.textAt "kind" == some "struct" then
+          let source ← inst.natAt "zirParameterIndex"
+          let base ← mapping.findIdx? (· == source)
+          let fields ← splitFields raw
+          require (mapping.count source == fields.length)
+          pure (fields.zipIdx.foldr (fun ((_, ty), i) rest =>
+            .bind (fieldRegister id i) ty (lift (.argument (base + i))) rest) next)
+        else pure (.bind id (← typeOf 17 raw) (← operation inst) next)
+      | "add_with_overflow" | "sub_with_overflow" | "mul_with_overflow" | "shl_with_overflow" =>
+        bindOverflow lift table id inst (← bodyWith mapping lift operation loops table guards fuel tail)
+      | "store" | "store_safe" => do
+        let next ← bodyWith mapping lift operation loops table guards fuel tail
+        let source := referenceTypeRaw table (← inst.get "rhs")
+        if [some "struct", some "overflowPair"].contains (source >>= (·.textAt "kind")) then
+          spillFields lift table id inst (← source) next
+        else pure (.bind id (← typeOf 17 (← inst.get "type")) (← operation inst) next)
       | "ret" | "ret_safe" => do
         require tail.isEmpty
         pure (.ret (← reference (← inst.get "operand")))
@@ -751,13 +867,13 @@ def bodyWith (lift : Prim → P) (operation : Raw → Option P) (loops : Bool)
       | "loop" => do
         require tail.isEmpty
         if enabled : loops = true then
-          pure (.loop enabled id (← bodyWith lift operation loops table guards fuel (← inst.listAt "body")))
+          pure (.loop enabled id (← bodyWith mapping lift operation loops table guards fuel (← inst.listAt "body")))
         else none
       | "cond_br" => do
         require tail.isEmpty
         pure (.branch (← reference (← inst.get "condition"))
-          (← bodyWith lift operation loops table guards fuel (← inst.listAt "thenBody"))
-          (← bodyWith lift operation loops table guards fuel (← inst.listAt "elseBody")))
+          (← bodyWith mapping lift operation loops table guards fuel (← inst.listAt "thenBody"))
+          (← bodyWith mapping lift operation loops table guards fuel (← inst.listAt "elseBody")))
       | "switch_br" => do
         require (tail.isEmpty && (← (← inst.get "type").textAt "kind") == "noreturn")
         let operand ← inst.get "operand"
@@ -770,10 +886,10 @@ def bodyWith (lift : Prim → P) (operation : Raw → Option P) (loops : Bool)
             let .enumeration decl := type | none
             require ((arms.flatMap Prod.fst).length == decl.tags.length)
             pure (.bind id (.scalar .unit) (lift .unreachable) (.ret (.constant (.scalar .unit))))
-          else bodyWith lift operation loops table guards fuel defaultBody
+          else bodyWith mapping lift operation loops table guards fuel defaultBody
         let decoded ← arms.zipIdx.mapM fun ((ranges, body), ordinal) => do
           let register := 3 * table.length + guards.length + id * 256 + ordinal
-          let selected ← bodyWith lift operation loops table guards fuel body
+          let selected ← bodyWith mapping lift operation loops table guards fuel body
           pure (register, ranges, selected)
         pure (decoded.foldr (fun (register, ranges, selected) rest =>
           let condition := match type with
@@ -785,20 +901,20 @@ def bodyWith (lift : Prim → P) (operation : Raw → Option P) (loops : Bool)
         let (child, _) ← errorUnion (← referenceType table operand)
         require ((← typeOf 17 (← inst.get "type")) == .scalar child)
         let ref ← reference operand
-        let handler ← bodyWith lift operation loops table guards fuel (← inst.listAt "errorBody")
+        let handler ← bodyWith mapping lift operation loops table guards fuel (← inst.listAt "errorBody")
         require (localDestinations handler [] [])
-        let continuation ← bodyWith lift operation loops table guards fuel tail
+        let continuation ← bodyWith mapping lift operation loops table guards fuel tail
         let condition := 2 * table.length + guards.length + id
         pure (.bind condition (.scalar .bool) (lift (.testError false ref))
           (.branch (.local condition) handler
             (.bind id (.scalar child) (lift (.unwrapError true ref)) continuation)))
       | "block" =>
         pure (.block id (← typeOf 17 (← inst.get "type"))
-          (← bodyWith lift operation loops table guards fuel (← inst.listAt "body"))
-          (← bodyWith lift operation loops table guards fuel tail))
+          (← bodyWith mapping lift operation loops table guards fuel (← inst.listAt "body"))
+          (← bodyWith mapping lift operation loops table guards fuel tail))
       | "dbg_stmt" | "dbg_var_val" | "dbg_var_ptr" | "dbg_arg_inline" => do
         require ((← inst.boolAt "debugOnly") && (← (← inst.get "type").textAt "kind") == "void")
-        bodyWith lift operation loops table guards fuel tail
+        bodyWith mapping lift operation loops table guards fuel tail
       | "slice_elem_val" | "ptr_elem_val" =>
         let left ← inst.get "lhs"
         require ((← left.textAt "kind") == "instruction")
@@ -814,29 +930,29 @@ def bodyWith (lift : Prim → P) (operation : Raw → Option P) (loops : Bool)
         let pointer := if tag == "slice_elem_val" then Prim.sliceElementPointer else Prim.elementPointer
         pure (.bind temporary (.pointer writable false byte) (lift (← binary inst pointer))
           (.bind id byte (lift (.load (.local temporary)))
-            (← bodyWith lift operation loops table guards fuel tail)))
+            (← bodyWith mapping lift operation loops table guards fuel tail)))
       | "memcpy" | "memmove" => do
         let guard ← copyLengthCheck table inst
         let code := .bind id (← typeOf 17 (← inst.get "type")) (← operation inst)
-          (← bodyWith lift operation loops table guards fuel tail)
+          (← bodyWith mapping lift operation loops table guards fuel tail)
         match guard with
         | none => pure code
         | some check => pure (.bind (2 * table.length + guards.length + id) (.scalar .unit) (lift check) code)
       | "struct_field_ptr" | "struct_field_ptr_index_0" | "struct_field_ptr_index_1" |
           "struct_field_ptr_index_2" | "struct_field_ptr_index_3" => do
         let result ← inst.get "type"
-        let next ← bodyWith lift operation loops table guards fuel tail
+        let next ← bodyWith mapping lift operation loops table guards fuel tail
         if let some ty := typeOf 17 result then
           pure (.bind id ty (← operation inst) next)
         else
           require (!table.any (Raw.usesInstruction id 128) && !guards.any (Raw.usesInstruction id 128))
           pure (.bind id (.scalar .unit) (lift (← zeroFieldProjection table inst result)) next)
       | _ => pure (.bind id (← typeOf 17 (← inst.get "type")) (← operation inst)
-          (← bodyWith lift operation loops table guards fuel tail))
+          (← bodyWith mapping lift operation loops table guards fuel tail))
     prefixGuards lift table.length id guards code
 
 def body (loops : Bool) (parameters : List Nat) (table guards : List Raw) :=
-  bodyWith id (fun inst => primitive parameters inst table) loops table guards
+  bodyWith parameters id (fun inst => primitive parameters inst table) loops table guards
 
 inductive SpecializationPolicy where
   | standalone
@@ -927,8 +1043,11 @@ def prepare (raw : Raw) (policy : SpecializationPolicy := .standalone) : Option 
   let sourceParameters ← parameterMapping raw signature parameterTypes.length policy
   let stored := (parameterTypes.zip sourceParameters).filter fun (parameter, _) =>
     policy != .directCall || (zeroStorage 17 parameter).isNone
-  let parameters ← stored.mapM (fun (parameter, _) => typeOf 17 parameter)
-  let mapping := stored.map Prod.snd
+  let slots ← stored.mapM fun (parameter, index) => do
+    if parameter.textAt "kind" == some "struct" then
+      pure ((← splitFields parameter).map fun (_, ty) => (ty, index))
+    else pure [(← typeOf 17 parameter, index)]
+  let (parameters, mapping) := slots.flatten.unzip
   let returnType ← typeOf 17 (← signature.get "returnType")
   let validity ← raw.get "sourceValidity"
   require ((← validity.textAt "schema") == "oksolc.source-validity.v1" &&
@@ -936,8 +1055,14 @@ def prepare (raw : Raw) (policy : SpecializationPolicy := .standalone) : Option 
   let guards ← validity.listAt "slices"
   let table ← raw.listAt "instructions"
   require (table.length > 0 && table.length ≤ 512)
+  let root ← raw.listAt "body"
+  for ((parameter, index), position) in stored.zipIdx do
+    if parameter.textAt "kind" == some "struct" then
+      let arg ← table[(← (← root[position]?).natural)]?
+      require (arg.textAt "tag" == some "arg" && arg.natAt "zirParameterIndex" == some index &&
+        (← arg.get "type").equal 128 parameter)
   checkCopyCoverage raw validity table
-  pure ⟨parameters, parameterTypes, returnType, mapping, guards, table, ← raw.listAt "body"⟩
+  pure ⟨parameters, parameterTypes, returnType, mapping, guards, table, root⟩
 
 def decode (loops : Bool) (raw : Raw) : Option (Program loops) := do
   let input ← prepare raw

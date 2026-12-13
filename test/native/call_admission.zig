@@ -39,6 +39,37 @@ const caller = f.derive(&leaf, &.{
     })),
 });
 const recursive_caller = f.derive(&caller, &.{f.set("/instructions/0/callee/identity/name", f.s("fixture.parent"))});
+const default_panic = f.derive(&caller, &.{
+    f.set("/instructions/0/type", never),
+    f.set("/instructions/0/callee/identity/name", f.s("debug.defaultPanic")),
+    f.set("/instructions/0/callee/identity/sourceFile", f.s("debug.zig")),
+    f.set("/instructions/0/callee/identity/sourceSha256", f.s("98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59")),
+    f.set("/instructions/0/arguments", f.arr(&.{
+        f.obj(&.{.{ "kind", f.s("constantPanicMessage") }}),
+        f.obj(&.{.{ "kind", f.s("nullTraceAddress") }}),
+    })),
+    f.set("/instructions/1/tag", f.s("unreach")),
+    f.remove("/instructions/1/operand"),
+});
+
+fn panicControls(ctx: *z.common.Context) !void {
+    for ([_]z.air.Profile{ .scalar, .memory, .loops, .calls, .recursive_calls }) |profile| {
+        const program = try z.air.decode(ctx, try f.load(ctx.allocator, default_panic), profile);
+        try std.testing.expect(std.mem.find(u8, program, ".panic") != null);
+    }
+    for ([_]f.Value{
+        f.derive(&default_panic, &.{f.set("/instructions/0/callee/identity/sourceSha256", f.repeat('a', 64))}),
+        f.derive(&default_panic, &.{f.set("/instructions/0/callee/identity/sourceFile", f.s("other.zig"))}),
+        f.derive(&default_panic, &.{f.set("/instructions/0/callee/identity/name", f.s("other.defaultPanic"))}),
+        f.derive(&default_panic, &.{f.set("/instructions/0/type", unit)}),
+        f.derive(&default_panic, &.{f.set("/instructions/0/arguments/0/kind", f.s("unsupported"))}),
+        f.derive(&default_panic, &.{f.remove("/instructions/0/arguments/1")}),
+        f.derive(&default_panic, &.{f.set("/instructions/1/tag", f.s("ret"))}),
+        f.derive(&default_panic, &.{f.set("/instructions/1/payloadVisited", f.b(false))}),
+        f.derive(&default_panic, &.{f.remove("/body/1")}),
+        f.derive(&default_panic, &.{f.add("/body/2", f.n("1"))}),
+    }) |invalid| try std.testing.expectError(error.InvalidInput, z.air.decode(ctx, try f.load(ctx.allocator, invalid), .calls));
+}
 const generic_leaf = f.derive(&leaf, &.{
     f.set("/name", f.s("fixture.child__func_1")),
     f.set("/signature/genericInstance", f.b(true)),
@@ -212,6 +243,7 @@ pub fn controls() !void {
         defer arena.deinit();
         var ctx: z.common.Context = .{ .allocator = arena.allocator() };
         try singletonControls(&ctx);
+        try panicControls(&ctx);
     }
     const definition = "pub fn child() void {} pub fn parent() void { child(); }";
     const identity_source = "pub fn child(comptime T: type, x: T) T { return x; } ";

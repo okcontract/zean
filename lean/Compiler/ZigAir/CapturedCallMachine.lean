@@ -54,12 +54,12 @@ private def functionWithTargets (targets : List Entry) (entry : Entry) (allowRec
       let identity ← readIdentity (← callee.get "identity")
       let target ← targets.find? (·.identity == identity)
       require (allowRecursion || target.index < entry.index)
-      let arguments ← callArguments inst target.input.parameterTypes
+      let arguments ← callArguments input.table inst target.input.parameterTypes
       require (arguments.length == target.input.parameters.length &&
         (← typeOf 17 (← inst.get "type")) == target.input.returnType)
       pure (.call target.index arguments)
     else pure (.memory (← primitive input.mapping inst input.table))
-  let code ← bodyWith MemoryCallMachine.Prim.memory operation true input.table input.guards 1024 input.root
+  let code ← bodyWith input.mapping MemoryCallMachine.Prim.memory operation true input.table input.guards 1024 input.root
   pure ⟨input.parameters, input.returnType, code⟩
 
 def function (earlier : List Raw) (raw : Raw) : Option Function := do
